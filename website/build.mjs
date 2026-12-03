@@ -25,6 +25,7 @@ export const groups = [
   ]],
   ['保护与授权', [
     ['docs/native-so.md', 'Android SO 加固'],
+    ['docs/design/channel-packaging.md', '渠道包写入'],
     ['docs/design/ios-hardening.md', 'iOS 工程接入'], ['docs/design/byos-key-server.md', 'BYOS 密钥服务'],
     ['docs/design/protected-resource-protocol.md', '业务资源保护'],
     ['docs/design/byos-risk-events-v2.md', '风险事件与撤销'],
