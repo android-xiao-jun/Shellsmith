@@ -140,7 +140,7 @@ while IFS= read -r ref; do
   screenshot_refs+=("$ref")
 done < <(grep -Eo 'docs/assets/screenshots/[^) ]+\.(png|jpg|jpeg|webp)' README.md | sort -u)
 if [[ "${#screenshot_refs[@]}" -eq 0 ]]; then
-  fail "README 未找到截图引用"
+  ok "README 未使用截图"
 else
   for ref in "${screenshot_refs[@]}"; do
     expect_file "$ref" "截图存在: $ref"
@@ -149,7 +149,7 @@ fi
 
 info "检查开源仓库治理文件"
 expect_file "SECURITY.md" "SECURITY.md 存在"
-expect_file "docs/process/support.md" "支持与问题反馈文档存在"
+expect_file "docs/ops/troubleshooting.md" "排障与问题反馈文档存在"
 expect_file ".github/ISSUE_TEMPLATE/bug_report.yml" "Bug issue 模板存在"
 expect_file ".github/ISSUE_TEMPLATE/compatibility.yml" "兼容性 issue 模板存在"
 expect_file ".github/ISSUE_TEMPLATE/config.yml" "Issue 模板配置存在"

@@ -80,7 +80,9 @@ android {
             if (byosRuntime) java.srcDir(if (byosPlay) "src/byosPlay/java" else "src/byosDevice/java")
         }
         if (byosRuntime) getByName("test").java.srcDir("src/byosTest/java")
+        if (byosRuntime && !byosPlay) getByName("test").java.srcDir("src/byosDeviceUnitTest/java")
         if (byosRuntime && !byosPlay) getByName("androidTest") {
+            assets.srcDir("../tests/fixtures/risk-events")
             java.srcDir("src/byosDeviceTest/java")
             manifest.srcFile("src/byosDeviceTest/AndroidManifest.xml")
         }
@@ -144,6 +146,8 @@ tasks.withType<Test>().configureEach {
         )
         dependsOn("bundleLibCompileToJarRelease")
         doFirst {
+            // 复用已锁定的打包器 JSON 实现，避免调用 Android 的单测占位方法，不新增依赖。
+            if (byosRuntime && !byosPlay) classpath = files("../tools/xop-pvm2-packer.jar") + classpath
             classpath = files(releaseClassesJar) + classpath
         }
     }

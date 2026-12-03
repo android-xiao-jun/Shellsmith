@@ -12,6 +12,7 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
+$previousPythonUtf8 = $env:PYTHONUTF8
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $byosRuntime = $env:MOCIKA_BYOS_RUNTIME -eq "1"
 $byosPlay = $byosRuntime -and $env:MOCIKA_BYOS_PLAY_INTEGRITY -eq "1"
@@ -70,6 +71,8 @@ Write-Host ""
 # 检查项目根目录
 Push-Location $ProjectRoot
 try {
+# Python 工具统一使用 UTF-8，结束后恢复调用环境。
+$env:PYTHONUTF8 = "1"
 
 if (-not (Test-Path "Cargo.toml") -or -not (Test-Path "shield-stub")) {
     Err "请在项目根目录运行此脚本"
@@ -259,7 +262,8 @@ $env:CARGO_TARGET_DIR            = $localTargetDir   # 强制输出到本地磁�
 # 消除 .so 字符串段中的本机路径信息
 $userHome = $env:USERPROFILE
 if (-not $userHome) { $userHome = $env:HOMEPATH }
-$env:RUSTFLAGS = "--remap-path-prefix `"${ProjectRoot}`"=. --remap-path-prefix `"${userHome}\.cargo`"=.cargo --remap-path-prefix `"${userHome}\.rustup`"=.rustup -C link-arg=-Wl,-z,max-page-size=16384"
+# arm64 复用依赖已有的 NEON 后端；其余架构仍由依赖选择原有实现。
+$env:RUSTFLAGS = "--remap-path-prefix `"${ProjectRoot}`"=. --remap-path-prefix `"${userHome}\.cargo`"=.cargo --remap-path-prefix `"${userHome}\.rustup`"=.rustup --cfg chacha20_force_neon -C link-arg=-Wl,-z,max-page-size=16384"
 
 Push-Location $rustSrc
 try {
@@ -361,15 +365,17 @@ try {
 
     if ($androidJar) {
         Write-Host "  使用 android.jar: $androidJar" -ForegroundColor Yellow
-        $apiSource = Join-Path $ProjectRoot "shield-stub\runtime-api\dev\mocika\shield\loader\MocikaPlayDelivery.java"
+        $apiSource = Join-Path $ProjectRoot "shield-stub\runtime-api\dev\mocika\shield\loader"
         $apiStage = Join-Path $tempDir "runtime-api"
         $apiJar = Join-Path $OutputDir "mocika-play-delivery-api.jar"
         New-Item -ItemType Directory -Path $apiStage | Out-Null
-        Run "javac" @("--release", "8", "-classpath", $androidJar,
-            "-d", $apiStage, $apiSource)
+        Run "javac" @("--release", "8", "-encoding", "UTF-8", "-classpath", $androidJar,
+            "-d", $apiStage, (Join-Path $apiSource "MocikaPlayDelivery.java"),
+            (Join-Path $apiSource "MocikaProtectedResources.java"),
+            (Join-Path $apiSource "MocikaInstallationProof.java"))
         Remove-Item $apiJar -Force -ErrorAction SilentlyContinue
         Run "jar" @("cf", $apiJar, "-C", $apiStage,
-            "dev/mocika/shield/loader/MocikaPlayDelivery.class")
+            "dev/mocika/shield/loader")
         Success "Play Delivery compileOnly API: $apiJar"
         Run $d8 @("--output", $OutputDir, $classesJar, "--min-api", "$runtimeMinApi", "--lib", $androidJar)
     } else {
@@ -453,6 +459,8 @@ $buildDate = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
   "byos_remote_key": $byosJson,
   "byos_auth": "$byosAuth",
   "byos_fetch_protocol": 2,
+  "risk_events_v1": $(if ($byosAuth -eq "device_approval") { "true" } else { "false" }),
+  "business_login_proof_v1": $(if ($byosAuth -eq "device_approval") { "true" } else { "false" }),
   "target_android_api": 35,
   "native_library": "libmocikashield.so",
   "native_name_placeholder": "mocikanativeslot",
@@ -471,6 +479,10 @@ $buildDate = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
   "assets_bridge": "$obfAssetsBridge",
   "assets_bridge_method": "open",
   "native_so_text": true,
+  "native_so_format": 4,
+  "native_archive_refs": true,
+  "dex_file_streaming": true,
+  "offline_key_provider": true,
   "native_so_functions": true
 }
 "@ | Set-Content (Join-Path $OutputDir "metadata.json") -Encoding UTF8
@@ -520,6 +532,10 @@ if ($byosRuntime) {
     $byosName = if ($byosPlay) { "resources-byos-play.zip" } else { "resources-byos.zip" }
     Copy-Item $resourcesZip (Join-Path $sharedOutput $byosName) -Force
     Success "BYOS 资源已生成: $byosName"
+    Run $python.Source @("scripts/prepare-memory-required-resources.py", (Join-Path $sharedOutput $byosName), (Join-Path $sharedOutput ($byosName.Replace(".zip", "-memory-required.zip"))), "--component-factory", $obfStubFactory)
+    if (-not $byosPlay) {
+        Run $python.Source @("scripts/prepare-native-memory-resources.py", (Join-Path $sharedOutput "resources-byos-memory-required.zip"), (Join-Path $sharedOutput "resources-byos-native-memory-required.zip"), "--sdk", $androidSdk, "--ndk", $ndkPath)
+    }
     return
 }
 
@@ -553,6 +569,10 @@ $standardMetadata = Get-Content (Join-Path $OutputDir "metadata.json") -Raw
   "assets_bridge": "$obfAssetsBridge",
   "assets_bridge_method": "open",
   "native_so_text": true,
+  "native_so_format": 4,
+  "native_archive_refs": true,
+  "dex_file_streaming": true,
+  "offline_key_provider": true,
   "native_so_functions": true
 }
 "@ | Set-Content (Join-Path $OutputDir "metadata.json") -Encoding UTF8
@@ -561,6 +581,10 @@ if (Test-Path $memoryResources) { Remove-Item $memoryResources -Force }
 Compress-Archive -Path $filesToPack -DestinationPath $memoryResources
 $standardMetadata | Set-Content (Join-Path $OutputDir "metadata.json") -Encoding UTF8
 Success "内存 DEX 候选资源: $memoryResources"
+$python = Get-Command python -ErrorAction SilentlyContinue
+if (-not $python) { $python = Get-Command python3 -ErrorAction SilentlyContinue }
+if (-not $python) { Err "必须内存候选构建需要 Python 3" }
+Run $python.Source @("scripts/prepare-memory-required-resources.py", $memoryResources, (Join-Path $OutputDir "resources-memory-required.zip"))
 
 Write-Host ""
 Write-Host "================================================" -ForegroundColor Green
@@ -582,5 +606,6 @@ Write-Host "  示例: .\target\release\shield.exe -i input.apk -o output.apk"
 Write-Host ""
 
 } finally {
+    $env:PYTHONUTF8 = $previousPythonUtf8
     Pop-Location
 }

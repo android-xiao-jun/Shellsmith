@@ -124,7 +124,7 @@ GUI 自动维护的应用级配置固定使用 `config.toml`。证书列表、�
 每次提交前，先查看最近几条 `git log`，若末尾存在与本次**同类型（type 相同）且主题相近**的提交，优先用 `git rebase -i` 将其合并（squash）为一条，再追加当前变更一并提交。避免积累大量碎片化提交。
 
 ### 提交信息禁止内部追踪编号
-提交信息（commit message）和文档中**不得出现内部路线图编号**。描述功能时直接说清楚做了什么，不引用编号。
+提交信息（commit message）和文档中**不得出现内部追踪编号**。描述功能时直接说清楚做了什么，不引用编号。
 
 ---
 
@@ -148,7 +148,7 @@ GUI 自动维护的应用级配置固定使用 `config.toml`。证书列表、�
 
 | 仓库 | homepage |
 |------|----------|
-| `kairowan/Shellsmith` | 留空；README 与 Releases 已覆盖用户入口，不维护重复的独立站点 |
+| `kairowan/Shellsmith` | `https://kairowan.github.io/Shellsmith/`；官网与文档站复用现有 `docs/`，下载指向 GitHub Releases，不另存一套文档正文 |
 
 ### Topics
 
@@ -160,31 +160,13 @@ GUI 自动维护的应用级配置固定使用 `config.toml`。证书列表、�
 
 ## 文档导航
 
-| 文档 | 内容 |
-|------|------|
-| [README.md](README.md) | 用户快速开始、工作原理概览 |
-| [docs/README.md](docs/README.md) | 文档总览、模块概览、阅读路线 |
-| [docs/ops/build.md](docs/ops/build.md) | 从源码编译的详细步骤（含 GUI、Windows） |
-| [docs/ops/environment.md](docs/ops/environment.md) | 环境要求与 NDK 配置（含 Windows Scoop 一键配置） |
-| [docs/ops/project-statistics.md](docs/ops/project-statistics.md) | 维护统计口径、自动化流程与数据边界 |
-| [docs/usage.md](docs/usage.md) | CLI 与 GUI 使用指南 |
-| [docs/design/internals.md](docs/design/internals.md) | 技术内参：DEXB v5/v6 格式、加解密算法、已知 Bug 全记录 |
-| [docs/design/native-library-packaging.md](docs/design/native-library-packaging.md) | Native 库打包：`extractNativeLibs`、ZIP 压缩/对齐与 ELF 页大小兼容方案 |
-| [docs/design/native-library-alias.md](docs/design/native-library-alias.md) | Native 库名去品牌化：任务别名、DEX 联动改写、冲突规避与兼容回归方案 |
-| [docs/design/stub-dex-minimization.md](docs/design/stub-dex-minimization.md) | Stub DEX 最小化：能力变体、职责下沉、二阶段加载实验与停止条件 |
-| [docs/design/runtime-security.md](docs/design/runtime-security.md) | Android 运行时安全：每次启动检查、DEX 缓存认证、Root 策略与内存 DEX 规划 |
-| [docs/design/ios-hardening.md](docs/design/ios-hardening.md) | iOS 源码保护：Swift Confidential、freeRASP、签名链、已知问题与验证边界 |
-| [docs/design/memory-dex-production.md](docs/design/memory-dex-production.md) | API 29 以上内存 DEX 正式接入：资源隔离、状态协议、迁移与回滚边界 |
-| [docs/design/dex-code-separation.md](docs/design/dex-code-separation.md) | DEX 代码保护研究：结构/方法代码分离、内存重建、分片恢复与停止条件 |
-| [docs/design/toolchain-modernization.md](docs/design/toolchain-modernization.md) | 工具链轻量化与自动化：CLI 契约、CI/Gradle 集成、局部原生重写与回退边界 |
-| [docs/design/asset-protection.md](docs/design/asset-protection.md) | 可选资源保护：显式资源清单、应用侧读取接口、性能与兼容边界 |
+| 入口 | 内容 |
+|---|---|
+| [docs/README.md](docs/README.md) | 全部现行文档 |
+| [docs/usage.md](docs/usage.md) | GUI、CLI、签名、资源及运行时选项 |
 | [docs/design/channel-packaging.md](docs/design/channel-packaging.md) | 渠道包写入：APK Signing Block 格式、V2/V3 约束与验证边界 |
-| [docs/design/android-4.4-compatibility.md](docs/design/android-4.4-compatibility.md) | Android 4.4 工控兼容：双 NDK、ABI、运行时分流与验证方案 |
-| [docs/design/architecture.md](docs/design/architecture.md) | 完整目录结构、工具路径检测逻辑、构建产物路径 |
-| [docs/design/gui.md](docs/design/gui.md) | GUI 设计：唯一正式桌面 GUI、页面结构、签名配置与维护约束 |
-| [docs/process/commit-convention.md](docs/process/commit-convention.md) | Commit Message 规范 |
-| [docs/process/release.md](docs/process/release.md) | 发布流程、版本号管理、三平台发布检查清单 |
-| [docs/process/test-checklist.md](docs/process/test-checklist.md) | 发布前与关键改动后的回归测试清单 |
-| [docs/process/feature-requests.md](docs/process/feature-requests.md) | 功能需求收集、投票口径与评审流程 |
-| [docs/process/roadmap.md](docs/process/roadmap.md) | 当前安全态势、后续更新计划、候选与停止项 |
-| [docs/process/roadmap-history.md](docs/process/roadmap-history.md) | 已完成版本、旧缺陷与研究过程历史档案 |
+| [docs/ops/build.md](docs/ops/build.md) | 开发环境、构建、NDK 与 API 19 |
+| [docs/design/internals.md](docs/design/internals.md) | 模块、包格式、密钥与 Native 打包 |
+| [docs/design/runtime-security.md](docs/design/runtime-security.md) | 启动检查、缓存认证与原生归档 |
+| [docs/process/test-checklist.md](docs/process/test-checklist.md) | 兼容性和发布回归 |
+| [docs/process/release.md](docs/process/release.md) | 版本与发布流程 |

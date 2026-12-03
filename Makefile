@@ -27,6 +27,7 @@ help:
 	@echo "  build-pvm2             从仓库 Java 源码重建 PVM2 打包器（JDK 17+）"
 	@echo "  test-pvm2              从源码构建并执行通用 DEX 方法验证"
 	@echo "  test-pvm2-runtime      检查 Native 明文生命周期、并发与 JNI 执行"
+	@echo "  test-native-so         用真实 Packer 验证 PSO4 区域密钥流不复用（需 NDK）"
 	@echo "  build-cli              编译 shield-cli 与 shellsmith-mcp（当前平台 release）"
 	@echo "  build-mcp              仅编译 shellsmith-mcp"
 	@echo "  build-stub             构建 shield-stub（Android AAR + 资源包）"
@@ -64,8 +65,18 @@ build-pvm2:
 test-pvm2:
 	$(PYTHON) tests/scripts/check-pvm2-packer.py
 
+.PHONY: test-native-so
+test-native-so:
+	$(PYTHON) tests/scripts/check-native-so-keystream.py
+
+.PHONY: test-native-memory
+test-native-memory:
+	$(PYTHON) tests/scripts/check-native-memory-elf.py
+	cargo test -p shield-core 原生内存
+
 test-pvm2-runtime:
 	$(PYTHON) tests/scripts/check-pvm2-runtime.py
+	$(PYTHON) tests/scripts/check-runtime-access-gate.py
 	cargo test --manifest-path shield-stub/src/main/rust/Cargo.toml xop_pvm2
 
 .PHONY: build-byos build-byos-play

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f6f9fb">
+  <title>{{TITLE}}</title>
+  <meta name="description" content="{{DESCRIPTION}}">
+  <link rel="canonical" href="https://kairowan.github.io{{CANONICAL}}">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="{{TITLE}}">
+  <meta property="og:description" content="{{DESCRIPTION}}">
+  <meta property="og:url" content="https://kairowan.github.io{{CANONICAL}}">
+  <meta property="og:image" content="https://kairowan.github.io{{BASE}}assets/brand.png">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="{{BASE}}assets/icon.png">
+  <link rel="stylesheet" href="{{BASE}}assets/site.css?v={{ASSET_VERSION}}">
+  <script src="{{BASE}}assets/site.js?v={{ASSET_VERSION}}" defer></script>
+</head>
+<body class="{{BODY_CLASS}}" data-base="{{BASE}}">
+  <a class="skip-link" href="#main">跳到正文</a>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="{{BASE}}" aria-label="Shellsmith 首页"><img src="{{BASE}}assets/icon.png" width="34" height="34" alt=""><span>Shellsmith</span></a>
+      <nav class="desktop-nav" aria-label="主导航">
+        <a href="{{BASE}}#capabilities">保护能力</a>
+        <a href="{{BASE}}#workflow">工作流程</a>
+        <a href="{{BASE}}docs/" {{DOC_ACTIVE}}>文档</a>
+      </nav>
+      <div class="header-actions">
+        <button class="search-trigger" type="button" data-search-open aria-haspopup="dialog" aria-label="搜索文档"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg><span>搜索文档</span><kbd>⌘ K</kbd></button>
+        <button class="icon-button theme-toggle" type="button" aria-label="切换到深色主题" title="切换主题"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 14.2A8.5 8.5 0 0 1 9.8 4 8.5 8.5 0 1 0 20 14.2Z"/></svg></button>
+        <a class="icon-button github-link" href="https://github.com/kairowan/Shellsmith" aria-label="GitHub 源码"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M12 .8A11.2 11.2 0 0 0 8.46 22.63c.56.1.77-.24.77-.54v-2.1c-3.12.68-3.78-1.32-3.78-1.32-.5-1.3-1.25-1.65-1.25-1.65-1.02-.7.08-.69.08-.69 1.13.08 1.73 1.16 1.73 1.16 1 .1.66 2.64 3.27 1.42.1-.73.39-1.23.71-1.52-2.49-.29-5.11-1.25-5.11-5.54 0-1.22.44-2.22 1.15-3-.12-.29-.5-1.42.11-2.96 0 0 .94-.3 3.08 1.15A10.7 10.7 0 0 1 12 6.66c.95 0 1.9.13 2.79.38 2.14-1.45 3.08-1.15 3.08-1.15.61 1.54.23 2.67.11 2.96.72.78 1.15 1.78 1.15 3.01 0 4.3-2.63 5.25-5.13 5.53.4.35.76 1.03.76 2.08v2.62c0 .3.2.65.77.54A11.2 11.2 0 0 0 12 .8Z"/></svg></a>
+        <a class="header-download" href="{{BASE}}#download">下载</a>
+        <details class="mobile-menu"><summary aria-label="打开导航菜单"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></summary><nav aria-label="手机导航"><a href="{{BASE}}#capabilities">功能</a><a href="{{BASE}}docs/">文档</a><a href="{{BASE}}docs/design/byos-key-server/">BYOS 接入</a><a href="{{BASE}}#download">下载</a><a href="https://github.com/kairowan/Shellsmith">GitHub 源码</a></nav></details>
+      </div>
+    </div>
+  </header>
+  {{CONTENT}}
+  <footer class="site-footer">
+    <div class="footer-inner"><div><a class="brand" href="{{BASE}}"><img src="{{BASE}}assets/icon.png" width="28" height="28" alt=""><span>Shellsmith</span></a><p>为自己的应用，多做一层保护。</p></div><nav aria-label="页脚导航"><a href="{{BASE}}docs/">使用文档</a><a href="https://github.com/kairowan/Shellsmith/releases/latest">正式下载</a><a href="https://github.com/kairowan/Shellsmith/issues">问题反馈</a><a href="{{BASE}}docs/ops/telemetry/">隐私与数据</a></nav></div>
+    <div class="footer-bottom"><span>© {{YEAR}} Shellsmith 贡献者</span><a href="https://github.com/kairowan/Shellsmith#许可证">MIT / Apache-2.0 开源协议</a><span>以代码为依据，以验证为边界。</span></div>
+  </footer>
+  <dialog class="search-dialog" aria-labelledby="search-title">
+    <div class="search-heading"><h2 id="search-title">搜索文档</h2><button type="button" class="search-close" aria-label="关闭搜索">Esc</button></div>
+    <label class="search-field"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg><input type="search" id="doc-search" placeholder="搜索加固、签名、BYOS…" autocomplete="off" aria-label="输入文档搜索关键词"></label>
+    <p class="search-status" role="status">输入关键词，搜索全部文档。</p>
+    <div class="search-results"></div>
+    <div class="search-help"><span><kbd>Tab</kbd> 切换结果　<kbd>Enter</kbd> 打开</span><span>仅在本站搜索</span></div>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,73 @@
+name: 项目官网与文档
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - website/**
+      - docs/**
+      - .github/workflows/pages.yml
+      - apps/shield-gui/package.json
+      - apps/shield-gui/package-lock.json
+      - apps/shield-gui/src-tauri/icons/png/**
+  pull_request:
+    paths:
+      - website/**
+      - docs/**
+      - .github/workflows/pages.yml
+      - apps/shield-gui/package.json
+      - apps/shield-gui/package-lock.json
+      - apps/shield-gui/src-tauri/icons/png/**
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.event_name == 'pull_request' && github.event.pull_request.number || 'production' }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: 生成并检查网站
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: apps/shield-gui/package-lock.json
+      - name: 安装现有 Markdown 渲染依赖
+        run: npm ci --prefix apps/shield-gui
+      - name: 生成官网与文档
+        run: node website/build.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: 检查文档、链接与搜索索引
+        run: node website/check.mjs
+      - name: 上传网站
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: target/website
+
+  deploy:
+    name: 发布 GitHub Pages
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 配置 Pages
+        uses: actions/configure-pages@v6
+      - name: 发布网站
+        id: deployment
+        uses: actions/deploy-pages@v5

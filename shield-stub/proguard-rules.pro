@@ -32,6 +32,12 @@
 # dynamic-feature refresh. Business code may call this class before protection,
 # so its package and public method names are a compatibility contract.
 -keep public class dev.mocika.shield.loader.MocikaPlayDelivery { public *; }
+-keep public class dev.mocika.shield.loader.MocikaProtectedResources { public *; }
+-keep public class dev.mocika.shield.loader.MocikaInstallationProof { public *; }
+-keep public class dev.mocika.shield.loader.MocikaNativeLibraries {
+    public static java.lang.String archiveLibrary(java.lang.ClassLoader, java.lang.String);
+    public static java.lang.String libraryPath(java.lang.ClassLoader, java.lang.String);
+}
 
 # StubApp：类名允许混淆（shield-cli 从 metadata.json 读取混淆后的类名）。
 # 框架入口方法（attachBaseContext/onCreate/getApplicationContext）覆盖 Application 父类，
@@ -70,6 +76,7 @@
     # JNI_OnLoad 按固定名称注册；独立 R8（BYOS）没有 AGP 的默认 native 保留规则。
     static native java.nio.ByteBuffer[] s(android.content.Context, byte[]);
     static native boolean t(android.content.Context, byte[]);
+    static native int aa(android.content.Context, byte[], java.lang.String);
     static native void y(int);
     static native byte[] z(byte[], int);
 }
@@ -78,3 +85,6 @@
 -keepclassmembers class dev.mocika.shield.loader.Ld {
     static byte[] fetchRemoteIkm(android.content.Context, java.lang.String, java.lang.String, java.lang.String);
 }
+
+# 描述符读取仅在 API 21+ 执行，禁止内联到旧系统加载路径。
+-keep,allowobfuscation class dev.mocika.shield.loader.MocikaNativeLibraries$ArchiveReference { *; }

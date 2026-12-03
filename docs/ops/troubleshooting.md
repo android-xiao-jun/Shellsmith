@@ -18,6 +18,12 @@ keytool -help
 
 如果加固或签名页提示缺少 `keytool`，通常说明当前 PATH 指向的是不完整运行时，或系统里安装了多个 Java 版本。
 
+## 中文证书 Alias 与 Java 编码
+
+核心与 GUI 共用 `keytool_command()`，显式指定 Java 默认字符集、标准输出和标准错误流为 UTF-8，并严格解码 Alias；无效 UTF-8 会失败，不猜测系统代码页或替换损坏字符。PKCS12 可能把 Alias 规范成小写，识别时应使用 keystore 实际返回值并忽略大小写比较。
+
+已有乱码 Alias 须从原 keystore 重新识别或导入，不重建密钥、不改写原证书。真实 JDK、GBK 模拟、JKS/PKCS12 和 APK 签名指纹回归命令见[证书管理回归](../process/test-checklist.md#证书管理)。macOS 的编码模拟不代表 Windows 原生验证通过。
+
 ## APK 签名检查
 
 输入 APK 必须已经签名。可使用仓库内置的 `apksigner.jar` 检查：
@@ -71,7 +77,7 @@ Google Play 16 KB 对齐问题反馈时，请同时提供 Google Play 的拒绝�
 unzip -lv app.apk | grep -E "lib/.+\\.so$"
 ```
 
-输出中的 `.so` 应显示为 `Stored`，不能显示为 `Defl:N` 等压缩方式。完整设计和判断边界见 [Android Native 库打包与加载兼容设计](../design/native-library-packaging.md)。
+输出中的 `.so` 应显示为 `Stored`，不能显示为 `Defl:N` 等压缩方式。完整设计和判断边界见 [Android Native 库打包与加载兼容设计](../design/internals.md#native-打包与任务别名)。
 
 ## APK 结构检查
 
@@ -158,6 +164,12 @@ bash scripts/check-release-ready.sh
 - issue 模板、支持文档、CI/Release workflow 是否存在
 - 是否误提交 APK、证书、数据库、配置文件等本地产物
 
-## 反馈问题
+## 问题反馈
 
-如果仍无法定位问题，请阅读 [支持与问题反馈](../process/support.md)，并在 GUI 的 **设置 → 问题反馈** 中提交：Bug 反馈的诊断信息会自动附带，无需手动复制。
+在 GUI 的“设置 → 问题反馈”中选择 Bug、兼容性问题或功能建议，预览后确认提交。Bug 会附带版本、系统和工具状态，服务不可用时回退浏览器预填表单。它会创建公开 GitHub issue；重复需求在原 issue 补充并使用 👍，不另建投票或路线图文档。
+
+- 签名/Alias 问题提供证书类型、校验结果及脱敏错误；不提供证书、密码或真实路径。
+- 安装/启动问题提供系统、ABI、签名方式、设备页大小与脱敏 `adb install`/`logcat` 结果。
+- 16 KB 问题说明 Play 拒绝信息、ZIP/ELF 检查及签名后是否又被其他工具修改。
+- 不公开 APK/AAB、密钥库、原始日志、内部路径、业务类名、账号和凭据。`pvm2-failure-*.json` 含业务标识，不能直接公开。
+- 安全漏洞按根目录 [SECURITY.md](../../SECURITY.md) 私下报告。公开样本使用不含业务代码、密钥与用户数据的最小 demo。

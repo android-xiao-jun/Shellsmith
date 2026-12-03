@@ -2225,6 +2225,14 @@ static void trim_vmp_locked(bool all) {
         if (item->vmp_in_use.load(std::memory_order_acquire) != 0) continue;
         it = erase_vmp_locked(it);
     }
+    auto& state = runtime_state();
+    if (all && g_vmp_lru.order.empty()
+            && state.environment_degraded.load(std::memory_order_acquire)) {
+        // 缓存锁串行化最后一次归还；状态锁同时排除初始化/相同输入重入。
+        // 初始化持状态锁时不进入缓存清理，避免反向锁顺序。
+        std::lock_guard<std::mutex> state_lock(state.mutex);
+        wipe_vector(state.config.insns_aes_key);
+    }
 }
 
 struct VmpUsePin {

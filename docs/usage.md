@@ -109,6 +109,10 @@ shield protect -i input.apk -o output.apk --exclude-abis armeabi,mips,mips64
 GUI 会在应用启动时检测一次本机 Java 环境，并将结果缓存到全局状态中；若未检测到完整 JDK 8+，或缺少 `keytool`，加固、签名、Alias 识别会直接阻断并给出明确提示。运行流程不依赖 `javac`。
 如果应用启动后你又安装或切换了 JDK，可在关于页手动点击“重新检测环境”刷新状态。
 
+### Android SO 加固
+
+在 APK/AAB 的严格代码保护中，可对符合条件的 Native 库启用 PSO4 函数区域加密。完整步骤、强制纳入选项及逐库报告见 [SO 加固指南](native-so.md)。
+
 ### 渠道包
 
 **渠道包**页面用于给已签名的 APK 批量写入 Walle 兼容渠道号，不依赖外部 JDK 或 walle-cli：
@@ -242,19 +246,21 @@ PVM2 自 v7 起已支持普通/复杂条件分支、`switch`、异常表与 `thr
 
 这些是按 DEX 描述符、方法指令和 Android 生命周期边界计算的通用规则，不依赖某个业务包名或某个应用的类名。PVM2 对对象接收者执行路径敏感的控制流保护：`if-eqz`/`if-nez` 已证明非空的路径可以继续虚拟化，多个路径合流时只保留所有路径都能证明的非空事实；直线调用仍保持 ART 与 PVM2 相同的空接收者异常语义。跨分支或异常边界、又无法证明非空的接收者记为 `nullable_receiver` 并保留 ART，本地创建且可证明非空的对象仍可继续虚拟化。静态调用不会被误当作需要接收者证明的实例调用。工具对无法证明语义等价的方法失败关闭并保留 ART；这能显著降低兼容风险，但不能对任意第三方 APK、厂商 ROM 或未提供的业务 Native SDK 做绝对“零崩溃”保证，正式发布仍需用目标 APK 和设备矩阵回归。
 
-业务 `.so` 的 APK 后处理层是“按库策略选择 + ELF 符号函数边界静态加密 + PSO2 认证密钥表 + 私有目录按函数区域解密加载”，能够提高直接静态反汇编成本。任一 ABI 缺少安全函数符号、含不安全重定位、超预算或属于系统/壳/高风险运行库时，整个同名库会跳过并计入报告，避免只加密部分 ABI。它仍是函数粒度的静态保护。
+APK/AAB 内的业务 SO 在 strict 流程中按库策略执行 PSO4 函数区域加密。GUI/CLI 操作、强制纳入、多 ABI 跳过规则、认证加载与明文缓存、机密性边界统一见 [Android SO 加固指南](native-so.md)；不将它与源码级 Native VMP 混为一谈。
 
 v8 新增经认证的声明参数类型表，修复把 `Object` 传入的 `Integer`、`Long` 等包装引用误拆箱的问题。非空推导同时覆盖真实异常边和 `instanceof` 成功分支。新产物须配套当前 Packer 与标准运行时，旧 APK 需要重新加固才能获得修复。
 
 关键方法清单中的方法采用 `clear_after_use`：最后一个递归或并发调用退出后，立即覆写并释放解析出的代码、字符串池和映射等明文；异常退出同样清理，下次调用重新认证解密。普通转换方法采用 `bounded_cache`，默认最多保留 32 个方法、8 MiB 自有明文存储；在用方法可暂时超出预算。策略随 PVM2 v7 镜像一起加密认证，不由外部报告控制。schema 2 报告的 `plaintext_policy` 记录实际核验结果，跳过方法为 `null`。旧打包器、旧运行时或缺少版本声明的资源包会被拒绝，请先执行 `make build-stub`。这会增加必保热点方法的重复解密成本，仍需在目标设备测量；清理不覆盖交给业务的 Java 对象，也不意味着运行中无法观察明文。
 
-需要真实 Native VMP 时，使用 [`native-vmp`](../native-vmp/README.md) 接入业务 CMake/NDK 编译链：显式 `MOCIKA_VMP` 函数会在 LLVM bitcode 阶段变为自定义 VM 字节码，原函数体替换为解释器入口；不支持的已标注语义会编译失败。当前真实子集覆盖最多 64 位的整数和 float/double 参数/返回、算术/位运算、比较、分支、switch、循环、PHI、`select`、标量类型转换、整数 min/max 和融合乘加；指针/内存、通用外部调用、严格浮点环境、半精度/向量、异常、原子与同步仍不在子集内。它不能对 APK 中已有的第三方 ELF 补做 VMP，但可以先对有源码的业务函数做 VMP，再由 strict PSO2 保护最终 `.so`。
+需要真实 Native VMP 时，使用 [`native-vmp`](../native-vmp/README.md) 接入业务 CMake/NDK 编译链：显式 `MOCIKA_VMP` 函数会在 LLVM bitcode 阶段变为自定义 VM 字节码，原函数体替换为解释器入口；不支持的已标注语义会编译失败。当前真实子集覆盖最多 64 位的整数和 float/double 参数/返回、算术/位运算、比较、分支、switch、循环、PHI、`select`、标量类型转换、整数 min/max 和融合乘加；指针/内存、通用外部调用、严格浮点环境、半精度/向量、异常、原子与同步仍不在子集内。它不能对 APK 中已有的第三方 ELF 补做 VMP，但可以先对有源码的业务函数做 VMP，再由 strict PSO4 保护最终 `.so`。
 
 GUI 的系统推荐默认值是“标准运行时 + 兼容环境保护 + balanced 代码保护 + balanced AI”，无需配置 PVM2 即可直接加固。高级设置会持久化；若上次保存了尚未配置完整的 strict 设置，主卡片会显示“使用推荐默认值（可直接加固）”，点击后恢复可用的推荐方案。该操作是显式切换，不会把 strict 静默降级。
 
 如果匹配到类但 PVM2 转换成功数为 0，任务仍会失败，并显示 `PVM2_ZERO_METHODS`、逐方法清单涉及的类数、方法数及实际跳过原因统计。无 DEX 方法体、初始化器、兼容排除、指令/寄存器等限制分别计数，未知原因不会猜测成指令问题。APK/AAB 输出目录会保留独立的 `pvm2-failure-*.json`，明确标记 `failed`，不覆盖成功产物或成功报告。该本地报告包含业务方法标识；“复制诊断摘要”只复制固定原因分类和数量。报告缺失、损坏或保存失败时会明确说明，不把零转换当作成功，也不自动关闭保护。
 
-“第几代”没有统一行业标准。当前能力应按实际范围描述：基础 DEX 加密封装、成功转换方法的 PVM2、构建级多态、资源/asset 与业务 ELF 静态保护，以及可选的源码级标量语义 Native VMP。不能把这些组件的存在等同于整个 APK 达到“3.5 代”。[代码保护升级方案](design/android-code-protection-upgrade.md)把“3.5 代”作为待验收的内部目标，要求关键方法清单、最终产物核验与运行时/性能证据；关键方法清单、产物核验、运行时清理和 Native 构建证据接入已实现，完整设备语义与性能矩阵仍待完成。Native VMP 的通用 C/C++ 语义、Play 内测也未完成，不能把本地结构验证算成真实设备或 Play 证据。
+保护范围按基础 DEX 封装、成功转换方法的 PVM2、资源与业务 ELF 保护，以及源码级 Native VMP 分别报告。关键方法清单、最终产物核验和运行时清理已接入；具体范围见 [PVM2 关键方法与验收报告](#pvm2-关键方法与验收报告)。转换成功、设备执行、完整业务性能和 Play 分发是不同的验收项，不能用组件数量或“第几代”标签代替实际证据。
+
+### AAB 加固与分发边界
 
 AAB 预检不会把 APK 解包器误用于 AAB：
 
@@ -285,7 +291,7 @@ shield install-apks build/app.apks --bundletool /path/to/bundletool.jar
 
 `install-apks` 只负责 bundletool 安装和设备选择，不会绕过签名、模块或运行时门禁。
 
-`protect-aab --engine mocika` 可处理单 base、install-time/条件/on-demand dynamic-feature，以及 install-time/fast-follow/on-demand Asset Pack。动态功能 DEX 与 base 共用 PVM2 密钥和全局 DEX 编号；dynamic-feature 与 Asset Pack 的 `assets` 必须全部转为 PAS2 后才会写回模块；dynamic-feature 的独立 `lib/<abi>/*.so` 会与 base 共用 PSO2 变换和运行时密钥表。fast-follow/on-demand Asset Pack 必须显式声明 `--play-delivery-adapter`，否则失败关闭。Instant App、dynamic-feature 的 `root/` 文件和无法被 PAS2/PSO2 覆盖的模块仍拒绝生成半保护包：
+`protect-aab --engine mocika` 可处理单 base、install-time/条件/on-demand dynamic-feature，以及 install-time/fast-follow/on-demand Asset Pack。动态功能 DEX 与 base 共用 PVM2 密钥和全局 DEX 编号；dynamic-feature 与 Asset Pack 的 `assets` 必须全部转为 PAS2 后才会写回模块；dynamic-feature 的独立 `lib/<abi>/*.so` 会与 base 共用 PSO4 变换和运行时密钥表。fast-follow/on-demand Asset Pack 必须显式声明 `--play-delivery-adapter`，否则失败关闭。Instant App、dynamic-feature 的 `root/` 文件和无法被 PAS2/PSO4 覆盖的模块仍拒绝生成半保护包：
 
 ```bash
 MOCIKA_SHIELD_KS_PASS='upload-keystore密码' \
@@ -305,7 +311,7 @@ shield protect-aab \
   --apks-output build/app.apks
 ```
 
-该命令会执行 AAB 校验、base APK 加固、模块级 PVM2/PAS2/PSO2 写回、protobuf base 重建、upload key 签名和最终 bundletool 校验。多模块保护要求 `--engine mocika --profile strict`、PVM2 Packer 和至少一个真实业务类前缀；任一代码、资源或 Native 模块未覆盖都会终止。`--runtime-cert-sha256` 是最终设备证书绑定，不是 upload key。若只是本地设备实验，可改用 `--allow-upload-cert-binding`，但该结果不能作为 Play 发布证据。最终仍必须在目标 Play 应用的内部测试轨道验证 Play 应用签名、服务端转换、下载/卸载/更新生命周期和真实 split APK。
+该命令会执行 AAB 校验、base APK 加固、模块级 PVM2/PAS2/PSO4 写回、protobuf base 重建、upload key 签名和最终 bundletool 校验。多模块保护要求 `--engine mocika --profile strict`、PVM2 Packer 和至少一个真实业务类前缀；任一代码、资源或 Native 模块未覆盖都会终止。`--runtime-cert-sha256` 是最终设备证书绑定，不是 upload key。若只是本地设备实验，可改用 `--allow-upload-cert-binding`，但该结果不能作为 Play 发布证据。最终仍必须在目标 Play 应用的内部测试轨道验证 Play 应用签名、服务端转换、下载/卸载/更新生命周期和真实 split APK。
 
 延迟 Asset Pack 的业务侧使用稳定类 `dev.mocika.shield.loader.MocikaPlayDelivery`。`scripts/build-stub.sh` 会生成 `shield-stub/build/outputs/resources/mocika-play-delivery-api.jar`，业务工程只允许用 `compileOnly(files(".../mocika-play-delivery-api.jar"))` 引用；不要把这个 JAR 打进 APK，真实实现会由加固 Stub 注入。Pack 可用后用 `openAsset(context, packName, path)` 流式读取认证明文，或用 `materializeAsset(...)` 写入应用私有目录供需要 seek/文件路径的 Native SDK 使用。运行时会反射注册可选的 SplitInstall/AssetPack 完成监听；业务未使用 Play Core 或监听不可用时，在自己的安装 Task 成功回调里调用 `MocikaPlayDelivery.refresh(context)`。
 
@@ -604,12 +610,40 @@ DEX 文件经 Zstd 压缩后体积通常会明显减小。新产物统一使用�
 - 首次启动额外耗时：取决于载荷大小、解密解压、方法保护与缓存策略，必须用目标设备实测
 - 运行时内存开销：随载荷与解释器方法数量变化，需对照测量 PSS 和峰值内存
 
-## 更多界面预览
+## 内部候选与高级接入
 
-以下截图使用当前 Shellsmith 界面，具体选项以当前版本为准。
+### 必须内存加载的内部候选
 
-![Shellsmith 当前加固页](assets/screenshots/readme-protect-main.png)
+显式使用 `--resources shield-stub/build/outputs/resources/resources-memory-required.zip` 可验证必须内存加载；BYOS 分别使用 `resources-byos-memory-required.zip` 或 `resources-byos-play-memory-required.zip`，其他取钥与签名参数沿用原配置。输入 APK 自身的 `minSdkVersion` 必须至少为 31，工具不自动提升原应用最低系统。候选默认关闭，仅供具备性能和兼容验证条件的 APK 内部测试，不作为 AAB、旧系统或所有厂商设备的兼容承诺。
 
+必须内存模式在预算不足、认证失败或组件工厂缺失时失败关闭，不生成文件 DEX；启动前清理工具自管的旧 DEX 缓存。取钥失败或内存启动中断后，下次仍可重新尝试内存加载，不切换到文件回退。普通标准运行时继续保留原兼容行为。
+
+内存加载不等于防内存提取或防 Hook，已解密的业务 SO 仍有文件路径。历史样本的短时采样显示内存占用明显增加，尚未完成长期性能门禁。候选资源不含 Frida/Gadget，动态测试只在独立诊断包中执行。
+
+### BYOS 业务 SO 内存候选
+
+`make build-byos` 同时生成配套的 SO 内存候选，仍需显式选择使用；也可从必须内存 DEX 资源重新生成：
+
+```bash
+python3 scripts/prepare-native-memory-resources.py \
+  shield-stub/build/outputs/resources/resources-byos-memory-required.zip \
+  shield-stub/build/outputs/resources/resources-byos-native-memory-required.zip \
+  --sdk "$ANDROID_HOME" --ndk "$ANDROID_HOME/ndk/29.0.14206865"
+```
+
+加固时显式传入该资源并使用 `--profile strict`。它要求输入 APK 最低 API 至少为 31、必须内存 DEX、PSO4 和包外密钥，旧核心会拒绝其资源协议 4。USB 离线预置使用 `resources-memory-required.zip` 生成候选，并在加固时配置 `--offline-key-output`，详见[离线预置说明](design/offline-key-provisioning.md)。缺少 BYOS 或 USB 配置时拒绝构建，不能降为包内恢复密钥。所选业务库按需认证解密，经密封 memfd 和 NDK `android_dlopen_ext` 加载；不生成业务 SO 明文缓存，也不在失败后转为文件加载。APK 中未选择保护的库和公开加载桥仍按正常方式打包。
+
+缺失 SONAME 时仅在布局可安全扩展的 ELF 中补齐，已有 SONAME 必须与库文件名一致；不满足布局约束或存在受保护依赖环时拒绝。DEX 路径表字段属于非 SDK 接口，平台不可用时失败关闭，因此此模式默认关闭，仍是 APK 内部候选，不能视为所有系统、厂商、插件或动态特性交付的兼容承诺。Java `System.loadLibrary` 路径已验证；自行按绝对路径 `System.load` 的 SDK 需单独验收。
+
+BYOS 继续决定启动取钥的批准与撤销；已放行进程的即时撤销和业务接口授权不能由本地返回值保证。内存中的代码仍可被已控制进程读取，Java 返回值也可能被 Hook；涉及付费、权限或请求是否合法的最终判断必须接入业务后端。
+
+`make test-native-memory` 运行 ELF 与资源协议检查。设备检查可运行 `python3 tests/scripts/check-native-memory-loader.py --serial <设备序列号> --sdk <SDK目录> --ndk <NDK目录>`；它使用真实加载器源码及 NDK 桥，覆盖直接缓冲区、错误注入、业务类归属、缺失 SONAME、依赖和并发 JNI，并只安装独立临时测试包。完整 BYOS 和业务验证仍需自己的隔离授权策略及测试应用。
+
+### BYOS HTTPS 证书信任
+
+桌面端与 CLI 的连接检查、DEX 及资源注册共用系统证书信任库。企业私有 CA 需先按平台方式配置信任；Linux 需安装系统 CA 证书包。证书链、有效期、主机名仍须匹配，注册不跟随重定向，不提供 HTTP 或跳过验证的回退。命令行的 `SSL_CERT_FILE` / `SSL_CERT_DIR` 可用于隔离测试信任库。
+
+Android 设备使用自己的证书信任策略。构建机信任私有 CA 不会自动使 APK 信任它；联调 APK 如需专用 CA，必须显式限定测试域名，不能把测试 CA 或跳过验证代码放入正式运行时资源。
 
 ### PVM2 关键方法与验收报告
 
@@ -630,6 +664,8 @@ shield protect --input input.apk --output protected.apk \
 
 `protect-aab` 接受同一参数，其他 AAB 签名/工具参数保持原用法。GUI 在 PVM2 设置中选择“关键方法清单”。API19 兼容资源仍不支持 PVM2。
 
+需调整 SO 选择范围时，使用 `--native-so-force-include`，具体边界和跳过原因见 [SO 强制纳入与跳过原因](native-so.md#强制纳入与跳过原因)。
+
 启用 PVM2 的成功输出旁会生成 `protected.apk.protection.json` 或 `protected.aab.protection.json`。统计分别展示转换成功率、选中方法覆盖率、原始指令字节覆盖率和必保方法覆盖率；未声明必保方法时该指标为 `null`，不记为 100%。这些百分比仅针对选择范围，不代表整个应用。报告包含逐方法原因、最终索引与产物摘要，不包含密钥或明文镜像，也不进入安装包。
 
 未转换的普通方法还会记录 `admission`：原兼容排除原因、桥接/合成标志、生成类名规则、直接协程父类、寄存器数、异常区数和指令计数。成功报告与 `pvm2-failure-*.json` 都保留这些本地事实，用于区分对象状态、调用、异常、协程及寄存器限制；它们不代表方法已获支持，也不进入可分享诊断摘要。初始化器和无代码方法仍直接查看原有原因分类。
@@ -639,6 +675,8 @@ shield protect --input input.apk --output protected.apk \
 这一路径支持经回归验证的字段读写、对象创建、静态/虚拟/接口/直接/父类调用、数组元素、空值调用、异常捕获与 finally、同步块。空值本身不再作为静态拒绝条件，运行时在原调用位置抛出并派发 `NullPointerException`。方法仍受支持指令、32 个寄存器（含编译临时寄存器）、4096 个 DEX 代码单元、编译后代码 65535 字节、分支偏移和异常表映射等边界约束；不是任意方法都能转换。标准 UTF-8 字符串保留内嵌空字符、补充平面字符及驻留身份；孤立 UTF-16 代理项明确拒绝，不能静默替换。
 
 数据、资源和媒体框架的专用兼容规则仍仅放行不访问外部状态、不调用其他方法的独立叶子方法。构造器、静态初始化器、生成桥接/合成方法、组件中的声明同步方法及 `hashCode/finalize` 等特殊对象契约仍保留。同步块已支持不代表所有声明同步方法都已开放。跳过项始终计入覆盖率分母，并保留实际分类。
+
+数据目录中的值转换方法另可进入共用编译器：参数和返回仅为基本类型、一维基本类型数组或 String，引用仅限受检标准库；字段只允许读取 `Locale.ROOT` 和 UTF-8 字符集常量。业务字段、业务方法调用、平台资源对象及同步块仍走原兼容限制。该检查只确认当前方法边界，不推断完整调用链的纯度，也不跳过编译器的逐指令、寄存器及产物核验。请求签名等方法因此不会仅因放在 `data/http` 目录就整批失去保护。
 
 精确必保清单同样受方法兼容检查约束，必保项被排除时任务失败，不会自动降级。所有候选都不可转换时仍返回 `PVM2_ZERO_METHODS`。本轮镜像协议为 v9，需要使用配套打包器和运行时重新加固；旧运行时拒绝新镜像，新运行时继续读取旧协议。覆盖报告只证明选择范围内的产物转换，不代表全部关键业务或全部运行路径已验收。
 
@@ -673,14 +711,14 @@ shield protect --input input.apk --output protected.apk \
 APK 的 `shield-cli.toml` 可在 `[protect]` 设置 `native_vmp_evidence`，相对配置路径基于
 配置文件目录。`protect-aab --engine mocika` 同样接受此参数；多模块仍要求既有 strict、
 PVM2 与模块覆盖条件。GUI 的 APK/AAB 页均提供“Native 构建证据清单（可选）”选择入口。
-普通 APK 可只核验 Native 证据而不启用 PVM2；叠加 PSO2 时沿用 strict + PVM2 配置。
+普通 APK 可只核验 Native 证据而不启用 PVM2；叠加 PSO4 时沿用 strict + PVM2 配置。
 
-统一 `.protection.json` 的 `native_vmp` 记录输入、输出库及构建报告摘要。PSO2 改写库时
+统一 `.protection.json` 的 `native_vmp` 记录输入、输出库及构建报告摘要。PSO4 改写库时
 必须通过完整还原核验，并绑定密钥表摘要。后续打包、AAB 重组和 Shellsmith 签名重新比对
 这些产物。清单以外的库不算 Native VMP 覆盖；构建核验成功仍保留
 `execution=not_recorded`，设备执行结果须独立验证。
 
-详细范围、运行时待办和设备验收见 [代码保护升级方案](design/android-code-protection-upgrade.md)。
+兼容性、业务和设备验收按[回归测试清单](process/test-checklist.md)执行；Native 语义边界以 [SDK 说明](../native-vmp/README.md)为准。
 
 ### 自动离线项目身份
 
@@ -698,6 +736,83 @@ PVM2 与模块覆盖条件。GUI 的 APK/AAB 页均提供“Native 构建证据�
 备份包含私有种子，不能公开或提交到 Git；导出拒绝覆盖已有文件，恢复拒绝覆盖同一包名和
 证书下的不同身份。存储加密沿用本地账户/路径派生机制，不抵抗已控制电脑账户的攻击者。
 
-这里采用“手机安装即用”的交付方式：独立项目种子不随 APK 分发，但运行所需的派生材料
+默认采用“手机安装即用”的交付方式：独立项目种子不随 APK 分发，但运行所需的派生材料
 仍有包内恢复路径。项目隔离与每次构建变化不代表 APK 不可静态还原，也不代表全部方法
 已虚拟化；覆盖和抗还原效果仍需按每个实际产物核验。
+
+需要不依赖后端的包外密钥时，可显式使用 `--offline-key-output /安全目录/device-key.private.json`，
+或填写 GUI APK 保护设置中的 USB 离线预置记录路径。此时每台设备安装或更新到新构建后都要由管理员
+通过 USB 配置对应密钥；密钥记录不能随 APK 分发。使用方法及安全边界见
+[USB 受控预置离线取钥](design/offline-key-provisioning.md)。
+
+## PAS2 资源与路由保护
+
+- 严格模式默认处理被 Java 或业务 ELF 引用、且可安全代理读取的 `assets/` 文件；每个文件按 1 MiB 分片，每片独立 AES-GCM 认证。
+- 加固端把常见 `AssetManager.open(String[, int])` 与 `openFd(String)` 调用改写到 Shellsmith 单 Stub。`openFd` 会先完成逐片认证，再原子写入按 APK 版本隔离的应用私有缓存并返回只读描述符，因此经该描述符进行随机读取或 mmap 仍可使用。
+- DEX 字符串池中的精确路径和目录前缀都会参与选择，因此 `"voices/" + name` 这类常见动态拼接可覆盖该目录下的安全文件。
+- 加固端还会有界扫描业务 ELF 中的静态资源路径，并生成经过认证的 Native 索引。被改写的 `Context.getAssets()` / `Resources.getAssets()` 会返回加入应用私有明文 ZIP overlay 的 `AssetManager`，覆盖常见 Java→JNI→`AAssetManager_open/openFileDescriptor` 交接路径。
+- 每次构建使用独立密钥并绑定应用签名；APK 内不保留明文 assets 路径索引。
+- DEX/JAR/APK/AAB、`.so`、数据库、字体和模型仍默认跳过；它们常由平台加载器、数据库引擎或第三方 mmap 路径直接消费，强制代理会降低兼容性。音视频可在检测到受支持读取路径时进入 PAS2，但必须用真实播放器回归 seek、并发和后台恢复。
+- packer 报告会把跳过项拆成扩展名策略、未出现在静态引用集合和 `dexopt/` 三类；这些统计只用于审计，不会把无法确认读取方式的文件强行纳入 PAS2。模型（`.onnx`、`.tflite`）是否移出跳过清单，必须先确认业务使用 `AssetManager.open`/`openFd` 或显式的受支持读取适配，再做真机回归。
+
+### 访问与格式边界
+
+- 不 Hook 系统 `AssetManager`；只改写当前 DEX 中可静态识别的 `open`/`openFd`/`getAssets` 调用。
+- 无法从 DEX 或 ELF 静态字符串推导出路径/目录前缀的完全动态路径、反射调用、启动前缓存的 `AssetManager`、直接文件系统路径以及第三方自建资源容器不会被伪装成已覆盖。未进入 PAS2 选择集的文件保持原样。
+- 不加密 Android 安装、资源索引、主题、布局或系统启动阶段必须直接访问的文件。
+- 不把明文长期释放到公共存储；确需临时文件时只能使用应用私有目录并定义清理策略。
+- 不复用 DEXB 表示资源载荷；资源格式必须独立版本化并失败关闭。
+
+普通 APK 对未覆盖读取方式保持原资源并报告跳过；AAB dynamic-feature/Asset Pack assets 必须全部完成保护才写回，不能输出半保护包。路由索引通过 `--protect-route-assets` 显式启用，`.rtap` 读取及设备回归要求见前文和[测试清单](process/test-checklist.md)。
+
+## 运行时界面保护
+
+这些选项默认关闭，APK/AAB 的 GUI 与 CLI 共用核心策略。
+
+```bash
+shield protect --input input.apk --output protected.apk \
+  --secure-screen --adb-policy report --runtime-recheck \
+  --screen-exempt-activities com.example.ShareActivity \
+  --obfuscate-resource-names --resource-name-keep share_button
+```
+
+开发源码时应显式指定本次构建的 `--resources shield-stub/build/outputs/resources/resources.zip`，避免自动发现本机已安装的旧资源包。窗口/资源改写需要 Java 17 与新版内置 Packer，可用 `--ui-packer` 指定。无需同时启用 PVM2。
+
+CLI 配置示例（`shield-cli.toml`）：
+
+```toml
+schema_version = 1
+[protect]
+input = "input.apk"
+output = "protected.apk"
+
+[protect.runtime_ui]
+secure_screen = true
+screen_exempt_activities = ["com.example.ShareActivity"]
+adb_policy = "report"
+runtime_recheck = true
+obfuscate_resource_names = true
+resource_name_keep = ["share_button"]
+```
+
+`--secure-screen=false` 等显式布尔值覆盖配置；关闭功能会清除配置中对应的例外名单。名单必须使用完整 Activity 类名或单个资源条目名，不支持通配符。
+
+### 实际覆盖
+
+- **防截图**：在 Activity 创建、启动和恢复阶段设置 `FLAG_SECURE`。改写已确认类型的 `Dialog.show()`、平台 `AlertDialog.Builder.show()` 和 `Window.clearFlags/setFlags/setAttributes` 调用。跨 DEX 解析应用子类；保留 `invoke-super`，保留 Builder/窗口的虚分派。Builder 返回后设置标记，未接管系统 Builder 实现。
+- **窗口例外**：按窗口 Context 中 Activity 的完整类名匹配。找不到所属 Activity 的窗口默认保护；例外仅停止额外施加标记，不移除业务自身的安全标记。
+- **ADB**：`off` 不读取；`report` 记录状态、不因此拒绝运行；`block` 对开启或未知状态拒绝运行。启动检查在业务 DEX 加载之前，进入前台立即检查，前台每 5 秒复查，并监听设置变化。拒绝后结束当前业务进程。
+- **环境复查**：复用现有 Native 反调试/Root 策略，只在前台周期执行，不反复计算大文件完整性。`compatible` 仍不因 Root 单独拒绝，`strict` 保持原行为。`gmain/gdbus` 通用线程名改为辅助信号。
+- **资源名称**：只改资源表中 `id` 独占的 key，保持数值 ID、类型和值。保留实际 DEX 字符串常量、指定名称、共享 key 和共享偏移；清除字符串池排序标记。UTF-8/UTF-16 均校验边界。稀疏/压缩条目、动态包、overlay 和未知块暂不处理。
+
+资源名称第一版有意保守：原包包含 **任意 Native SO 或 assets 文件**，或者出现动态资源查名/代码加载特征时，整包跳过名称改写，并报告原因。不是只看开关就声称保护生效。AAB 暂不支持资源名称混淆，开启时明确拒绝；其余运行时功能覆盖 base 和已暂存的 feature DEX。Xop 独立壳不支持这组开关，也明确拒绝。
+
+进度事件包含生效策略、窗口改写数量、未确认的同名调用数量、资源改名/保留/跳过数量与原因。CLI `--json` 和 GUI 共用这些事件；不向 APK 写入原名映射。旧 Runtime 未声明 `runtime_ui=true` 时，禁止开启运行时功能。
+
+### 防护边界
+
+`FLAG_SECURE` 不隐藏视图树、按钮文字、接口返回内容，也不阻止 `adb input`。没有把开启无障碍当作攻击，更没有禁用 TalkBack。USB 调试开关不是连接状态；API 30 起的无线调试读取 AOSP 隐藏设置，部分 ROM 无法读取时明确为未知，因此应先用 `report` 回归后再选 `block`。
+
+反射/Native 调用、无法解析继承链的第三方 Builder、自建 WindowManager 窗口、系统修改和 Hook 绕过不属于完整覆盖。前台复查也不保证检测到改名或隐藏的注入。客户端保护不能阻止所有运行时观察，不能替代服务端鉴权、数据最小化与接口风控。
+
+回归入口为 `bash tests/scripts/check-ui-packer.sh` 与 `bash tests/scripts/run-runtime-ui-e2e.sh`；构建后按目标设备验证窗口例外、ADB 策略、旋转、多窗口、TalkBack 和录屏，不能仅凭黑色截图判断所有 ROM 已覆盖。

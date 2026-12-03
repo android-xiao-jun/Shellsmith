@@ -2,6 +2,7 @@ pub(crate) mod cache_identity;
 pub(crate) mod dex;
 pub(crate) mod manifest;
 pub(crate) mod native_alias;
+pub(crate) mod native_archive;
 pub(crate) mod pvm2_format;
 pub(crate) mod resource_format;
 pub(crate) mod runtime;

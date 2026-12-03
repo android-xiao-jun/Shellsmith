@@ -17,6 +17,7 @@ public final class Ld {
             ClassLoader classLoader, String[] dexPaths, String optimizedDirectory);
 
     private static native byte[][] q(Context context, byte[] dexData);
+    private static native int aa(Context context, byte[] data, String directory);
 
     private static native int r();
 

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,21 +81,34 @@ pub(crate) struct NativeSoTransformReport {
     pub(crate) skipped_reloc: usize,
     pub(crate) skipped_budget: usize,
     pub(crate) function_regions: usize,
+    pub(crate) coverage: Vec<serde_json::Value>,
 }
 
 pub(crate) fn transform_native_sos(
     java: &Path,
     packer: &Path,
     apk_dir: &Path,
-    ikm: &[u8],
-    signature: &str,
-    record_evidence: bool,
+    key: &[u8; 16],
+    archive_libraries: &[String],
+    force_include: &[String],
+    memory_native: bool,
 ) -> Result<(
     NativeSoTransformReport,
     BTreeMap<String, crate::native_vmp::NativeTransition>,
 )> {
-    let key = crate::dex_packer::derive_native_so_key(ikm, signature);
-    let evidence = record_evidence.then(NamedTempFile::new).transpose()?;
+    let evidence = NamedTempFile::new()?;
+    // 逐库清单是构建期覆盖判定的一部分；不能用一个无关的 System.load 代表全部归档库。
+    let archive_list = if archive_libraries.is_empty() {
+        None
+    } else {
+        let mut list = NamedTempFile::new()?;
+        for entry in archive_libraries {
+            let name = entry.rsplit('/').next().context("原生归档库路径无效")?;
+            writeln!(list.as_file_mut(), "{name}")?;
+        }
+        list.as_file_mut().flush()?;
+        Some(list)
+    };
     let mut command = no_window_command(java);
     command
         .arg("-jar")
@@ -103,11 +116,19 @@ pub(crate) fn transform_native_sos(
         .arg("native-so-transform")
         .arg("--apk-dir")
         .arg(apk_dir)
-        .env("MOCIKA_NATIVE_SO_KEY_HEX", hex_lower(&key))
+        .env("MOCIKA_NATIVE_SO_KEY_HEX", hex_lower(key))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(file) = &evidence {
-        command.arg("--report-out").arg(file.path());
+    command.arg("--report-out").arg(evidence.path());
+    if memory_native {
+        command.arg("--memory-native");
+    }
+    if let Some(list) = &archive_list {
+        command.arg("--archive-load-calls");
+        command.arg("--archive-libraries-file").arg(list.path());
+    }
+    for name in force_include {
+        command.arg("--force-include").arg(name);
     }
     let output = command
         .output()
@@ -118,7 +139,7 @@ pub(crate) fn transform_native_sos(
             &String::from_utf8_lossy(&output.stderr)
         ));
     }
-    let report = parse_native_so_report(&String::from_utf8_lossy(&output.stdout))?;
+    let mut report = parse_native_so_report(&String::from_utf8_lossy(&output.stdout))?;
     let table = apk_dir.join("assets/protector/mocika-sokeys.bin");
     if report.encrypted_files == 0 {
         if table.exists() {
@@ -126,28 +147,32 @@ pub(crate) fn transform_native_sos(
         }
     } else {
         let data = fs::read(&table).context("Native SO 加密后缺少认证密钥表")?;
-        if data.len() < 4 + 12 + 16 + 4 || &data[..4] != b"PSO2" {
+        if data.len() < 4 + 12 + 16 + 8 || &data[..4] != b"PSO4" {
             anyhow::bail!("Native SO 认证密钥表格式无效");
         }
         if report.encrypted_basenames == 0 || report.encrypted_basenames > report.encrypted_files {
             anyhow::bail!("Native SO 保护报告中的文件/名称计数无效");
         }
     }
-    let transitions = if let Some(file) = evidence {
+    let transitions = {
         #[derive(serde::Deserialize)]
         struct Evidence {
             schema_version: u32,
             libraries: BTreeMap<String, crate::native_vmp::NativeTransition>,
+            coverage: Vec<serde_json::Value>,
         }
-        let detail: Evidence = serde_json::from_slice(&fs::read(file.path())?)
-            .context("Packer 未输出 PSO2 还原核验记录，请重建 Packer")?;
+        let detail: Evidence = serde_json::from_slice(&fs::read(evidence.path())?)
+            .context("Packer 未输出原生逐库覆盖和还原核验记录，请重建 Packer")?;
         anyhow::ensure!(
             detail.schema_version == 1 && detail.libraries.len() == report.encrypted_files,
-            "PSO2 核验记录版本或数量不匹配"
+            "PSO4 核验记录版本或数量不匹配"
         );
+        anyhow::ensure!(
+            detail.coverage.len() == report.encrypted_files + report.skipped,
+            "原生保护清单数量与摘要不一致"
+        );
+        report.coverage = detail.coverage;
         detail.libraries
-    } else {
-        BTreeMap::new()
     };
     Ok((report, transitions))
 }
@@ -167,6 +192,7 @@ fn parse_native_so_report(stdout: &str) -> Result<NativeSoTransformReport> {
         skipped_reloc: required_usize(&values, "skipped_reloc")?,
         skipped_budget: required_usize(&values, "skipped_budget")?,
         function_regions: required_usize(&values, "function_regions")?,
+        coverage: Vec::new(),
     })
 }
 

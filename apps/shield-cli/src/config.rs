@@ -23,6 +23,7 @@ pub(crate) struct CliConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProtectConfig {
+    protected_resource_manifest: Option<PathBuf>,
     #[serde(default)]
     runtime_ui: shield_core::RuntimeUiProtection,
     ui_packer: Option<PathBuf>,
@@ -36,6 +37,9 @@ struct ProtectConfig {
     ai_resistance: Option<String>,
     pvm2_required_methods: Option<PathBuf>,
     native_vmp_evidence: Option<PathBuf>,
+    #[serde(default)]
+    native_so_force_include: Vec<String>,
+    large_heap: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -85,6 +89,10 @@ impl CliConfig {
 
     pub(crate) fn merge_protect(&self, args: ProtectArgs) -> Result<ResolvedProtectArgs> {
         Ok(ResolvedProtectArgs {
+            offline_key_output: args.offline_key_output,
+            protected_resource_manifest: args
+                .protected_resource_manifest
+                .or_else(|| self.protect.protected_resource_manifest.clone()),
             byos_endpoint: args.byos_endpoint,
             byos_api_key: args.byos_api_key,
             byos_auth: args.byos_auth,
@@ -126,6 +134,16 @@ impl CliConfig {
             native_vmp_evidence: args
                 .native_vmp_evidence
                 .or_else(|| self.protect.native_vmp_evidence.clone()),
+            native_so_force_include: if args.native_so_force_include.is_empty() {
+                self.protect.native_so_force_include.clone()
+            } else {
+                args.native_so_force_include
+            },
+            large_heap: args
+                .large_heap
+                .or(parse_large_heap(self.protect.large_heap.as_deref())?)
+                .unwrap_or_default()
+                .as_option(),
             protect_route_assets: args.protect_route_assets,
             json: args.json,
             verbose: args.verbose,
@@ -195,6 +213,7 @@ impl CliConfig {
             &mut self.protect.apksigner,
             &mut self.protect.pvm2_required_methods,
             &mut self.protect.native_vmp_evidence,
+            &mut self.protect.protected_resource_manifest,
             &mut self.sign.input,
             &mut self.sign.output,
             &mut self.sign.keystore,
@@ -211,6 +230,8 @@ impl CliConfig {
 }
 
 pub(crate) struct ResolvedProtectArgs {
+    pub offline_key_output: Option<PathBuf>,
+    pub protected_resource_manifest: Option<PathBuf>,
     pub byos_endpoint: Option<String>,
     pub byos_api_key: Option<String>,
     pub byos_auth: Option<shield_core::ByosAuth>,
@@ -230,6 +251,8 @@ pub(crate) struct ResolvedProtectArgs {
     pub xop_true_vmp_prefix: Vec<String>,
     pub pvm2_required_methods: Option<PathBuf>,
     pub native_vmp_evidence: Option<PathBuf>,
+    pub native_so_force_include: Vec<String>,
+    pub large_heap: Option<bool>,
     pub protect_route_assets: bool,
     pub json: bool,
     pub verbose: bool,
@@ -257,6 +280,17 @@ pub(crate) struct ResolvedChannelArgs {
     pub output_dir: PathBuf,
     pub force: bool,
     pub json: bool,
+}
+
+fn parse_large_heap(value: Option<&str>) -> Result<Option<crate::args::LargeHeapArg>> {
+    value
+        .map(|value| match value.to_ascii_lowercase().as_str() {
+            "auto" => Ok(crate::args::LargeHeapArg::Auto),
+            "on" | "true" => Ok(crate::args::LargeHeapArg::On),
+            "off" | "false" => Ok(crate::args::LargeHeapArg::Off),
+            _ => bail!("large_heap 仅支持 auto、on 或 off"),
+        })
+        .transpose()
 }
 
 fn required_path(value: Option<PathBuf>, flag: &str) -> Result<PathBuf> {

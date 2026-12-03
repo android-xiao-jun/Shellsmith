@@ -7,6 +7,25 @@ use std::fs;
 use std::path::Path;
 
 pub(crate) const XOP_PVM2_SIDECAR_NAME: &str = "xop-pvm2.bin";
+pub(crate) const RUNTIME_SIDECAR_PATH: &str = "assets/protector/mocika-runtime.bin";
+
+/// 复用 DEXB 封装，仅恢复进程运行时；每次打包仍生成独立随机 nonce。
+pub(crate) fn pack_runtime_sidecar(
+    input: &Path,
+    output: &Path,
+    ikm: &[u8],
+    signature: &str,
+    byos: Option<(&str, &str)>,
+    compression_layers: u8,
+) -> Result<()> {
+    let mut packer = packer::DexPacker::new();
+    packer.set_compression_layers(compression_layers)?;
+    packer.add_entry(input, XOP_PVM2_SIDECAR_NAME)?;
+    match byos {
+        Some((token, endpoint)) => packer.pack_byos(output, ikm, signature, token, endpoint),
+        None => packer.pack(output, ikm, signature),
+    }
+}
 
 pub(crate) fn derive_xop_pvm2_key(ikm: &[u8], signature: &str) -> [u8; 16] {
     crypto::derive_xop_pvm2_key(ikm, signature.as_bytes())

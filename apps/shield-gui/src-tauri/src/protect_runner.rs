@@ -104,6 +104,9 @@ pub(crate) struct ProtectExecution {
     pub(crate) xop_true_vmp_prefixes: Vec<String>,
     pub(crate) pvm2_required_methods: Option<String>,
     pub(crate) native_vmp_evidence: Option<String>,
+    pub(crate) native_so_force_include: Vec<String>,
+    pub(crate) offline_key_output: Option<String>,
+    pub(crate) protected_resource_manifest: Option<String>,
     pub(crate) protect_route_assets: bool,
     pub(crate) signing_certificate: Option<CertificateRecord>,
     pub(crate) signed_output: Option<String>,
@@ -204,6 +207,14 @@ pub(crate) async fn execute_protect_apk(
                 ExecutionFailure::diagnosed(err.to_string(), Diagnostic::from_error(&err))
             })?;
         let opts = ProtectOptions {
+            offline_key_output: request
+                .offline_key_output
+                .map(PathBuf::from)
+                .map(strip_unc_prefix),
+            protected_resource_manifest: request
+                .protected_resource_manifest
+                .map(PathBuf::from)
+                .map(strip_unc_prefix),
             byos_endpoint: request.byos.as_ref().map(|v| v.profile.endpoint.clone()),
             byos_api_key: request.byos.as_ref().map(|v| v.api_key.clone()),
             byos_auth: request
@@ -246,6 +257,8 @@ pub(crate) async fn execute_protect_apk(
                 .native_vmp_evidence
                 .map(PathBuf::from)
                 .map(strip_unc_prefix),
+            native_so_force_include: request.native_so_force_include,
+            large_heap: None,
             protect_route_assets: request.protect_route_assets,
             external_pvm2_dex_dir: None,
             external_pas2_assets_dir: None,

@@ -94,11 +94,14 @@ rm -rf "$WORK_DIR/lib/arm64-v8a" "$WORK_DIR/lib/x86" "$WORK_DIR/lib/x86_64"
 cp "$API19_OUTPUT/jniLibs/armeabi-v7a/libmocikashield.so" \
     "$WORK_DIR/lib/armeabi-v7a/libmocikashield.so"
 perl -pi -e 's/"min_android_api": 21/"min_android_api": 19/' "$WORK_DIR/metadata.json"
+perl -pi -e 's/"native_archive_refs": true/"native_archive_refs": false/' "$WORK_DIR/metadata.json"
+perl -pi -e 's/"offline_key_provider": true/"offline_key_provider": false/' "$WORK_DIR/metadata.json"
 perl -pi -e 's/"xop_pvm2": true/"xop_pvm2": false/' "$WORK_DIR/metadata.json"
 # API 19 兼容资源不含 PVM2 运行时，因此不应声明 PVM2 镜像格式版本。
 perl -ni -e 'print unless m{"xop_pvm2_format":}' "$WORK_DIR/metadata.json"
 perl -pi -e 's/"native_so_text": true/"native_so_text": false/' "$WORK_DIR/metadata.json"
 perl -pi -e 's/"native_so_functions": true/"native_so_functions": false/' "$WORK_DIR/metadata.json"
+perl -ni -e 'print unless m{"native_so_format":}' "$WORK_DIR/metadata.json"
 perl -0pi -e 's/"supported_architectures":\s*\[[^\]]*\]/"supported_architectures": [\n    "armeabi-v7a"\n  ]/' "$WORK_DIR/metadata.json"
 if ! grep -q '"min_android_api": 19' "$WORK_DIR/metadata.json"; then
     echo "错误：Android 4.4 兼容资源元数据未正确设置 min_android_api=19"

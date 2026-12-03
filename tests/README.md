@@ -24,6 +24,8 @@
 python3 tests/scripts/measure-apk-acceptance.py --self-test
 ```
 
+前台启动采样要求启动前后屏幕均明确亮起、系统锁屏未显示；状态不可识别同样拒绝，失败时保留电源及锁屏快照。ADB 使用 USB 传输不代表设备将供电识别为 USB，实测需核对供电类型；临时常亮设置应在结束后恢复原值。
+
 启动失败、超时以及后续进程消失等错误，会在脚本最终强停之前尽力保存 `exit-info`、有限系统错误日志、独立 crash 缓冲区末尾 100 条日志、system_server 在 main/system 缓冲区的末尾 400 条日志与设备运行时间；即使没有重试预算也保留诊断。某条诊断命令失败不会覆盖原始错误，日志不清空。新增 `warmups` 保留每次预热，`first_after_clear=true` 单独标记清数据后的首次启动，不能与缓存启动样本合并计算。诊断日志可能含设备信息，仅保存在授权的本地报告中。
 
 `launches` 在发起每一次启动前落盘，保留预热、采样及重试的身份、UTC 时间和宿主单调时钟，随后更新为 `measured` 或 `failed`；中断后仍为 `running` 的条目不能计为成功。启动计时成功也不代替后续 PSS/进程存活检查，正式统计仍以 `rows` 为准。单调时钟只用于同一次宿主开机内的间隔比较。
@@ -37,11 +39,11 @@ python3 tests/scripts/measure-apk-acceptance.py --self-test
 `tests/java/com/yqsh/protector/packer/ApkRecoveryCheck.java` 复现 DEXB v6 的公开材料恢复边界，使用现有打包器依赖、JDK 17 和本机 `zstd`，不需要 keystore 或构建密钥：
 
 ```bash
-javac --release 17 -cp tools/xop-pvm2-packer.jar -d target/recovery-check tests/java/com/yqsh/protector/packer/ApkRecoveryCheck.java tests/java/com/yqsh/protector/packer/Pvm2RuntimeImages.java
+javac --release 17 -cp tools/xop-pvm2-packer.jar -d target/recovery-check tests/java/com/yqsh/protector/packer/ApkRecoveryCheck.java tests/java/com/yqsh/protector/packer/Pvm2RuntimeImages.java tests/java/com/yqsh/protector/packer/Pvm2ProtectionCheck.java
 java -cp target/recovery-check:tools/xop-pvm2-packer.jar com.yqsh.protector.packer.ApkRecoveryCheck protected.apk new-recovery-dir /path/to/zstd protected.apk.protection.json
 ```
 
-Windows classpath 分隔符改为 `;`。输出目录必须不存在。检查恢复 DEX、VM 镜像、产物绑定及完整跳板，并使用公开的指令布局将操作码、寄存器和立即数映射规范化。存在 PSO2 密钥表时，也尝试恢复其中列出的 ELF 函数区域，记录恢复文件摘要；需另与授权原 APK 对照。规范化结果一致只能证明这一层的分析可复用；语义恢复还需独立核验输入输出。耗时只记录已有检查工具的执行时间，不包括开发工具、阅读源码或黑盒分析时间。恢复结果含业务代码，仅保留在授权的本地输出目录。
+Windows classpath 分隔符改为 `;`。输出目录必须不存在。检查恢复 DEX、VM 镜像、产物绑定及完整跳板，并使用公开的指令布局将操作码、寄存器和立即数映射规范化。存在 PSO2/PSO3/PSO4 密钥表时，也尝试恢复其中列出的 ELF 函数区域；PSO4 使用逐区域 HKDF+ChaCha20，记录恢复文件摘要；需另与授权原 APK 对照。规范化结果一致只能证明这一层的分析可复用；语义恢复还需独立核验输入输出。耗时只记录已有检查工具的执行时间，不包括开发工具、阅读源码或黑盒分析时间。恢复结果含业务代码，仅保留在授权的本地输出目录。
 
 ## PVM2 必保方法清理与 v8 声明参数
 
@@ -51,13 +53,17 @@ Windows classpath 分隔符改为 `;`。输出目录必须不存在。检查恢�
 
 v8 追加经认证的参数类型表，包装对象按声明保留引用。v9 的 `invoke-super` 方法引用记录 `直接父类|原引用类型->方法签名`，类调用从声明父类分派，接口调用保留原接口；旧运行时因协议版本不匹配拒绝新镜像。新运行时仍能解析 v6/v7/v8，未知未来版本必须拒绝。必须一起重建打包器和标准壳资源。
 
-`ANDROID_SDK_ROOT=/path/to/sdk python3 tests/scripts/check-pvm2-art.py --output target/pvm2-art --serial 明确设备序列号` 生成自有 Java/D8 整包，实际验证未加固基线、加固首次启动、再次启动、覆盖安装及装回基线。默认 46 个方法通过最终产物验证，每次执行 525 项断言，覆盖字段/数组/对象状态、调用、空值和异常、锁竞争、较大方法、字符串空字符/补充平面字符/驻留身份，以及祖先引用和派生接收者下的父类调用。`--min-api 26` 额外保留原生接口默认方法，默认 23 验证 D8 脱糖；`--without-resource-table` 验证无资源表。省略 `--serial` 只构建检查，不能当作执行通过。同一设备重复安装必须复用输出目录内的测试证书。
+`ANDROID_SDK_ROOT=/path/to/sdk python3 tests/scripts/check-pvm2-art.py --output target/pvm2-art --serial 明确设备序列号` 生成自有 Java/D8 整包，实际验证未加固基线、加固首次启动、再次启动、覆盖安装及装回基线。默认双 DEX 样本中 50 个方法通过最终产物验证，每次执行 545 项断言，覆盖字段/数组/对象状态、调用、空值和异常、锁竞争、较大方法、字符串空字符/补充平面字符/驻留身份，以及祖先引用和派生接收者下的父类调用。`--min-api 26` 额外保留原生接口默认方法，默认 23 验证 D8 脱糖；`--without-resource-table` 验证无资源表。省略 `--serial` 只构建检查，不能当作执行通过。同一设备重复安装必须复用输出目录内的测试证书。
+
+追加 `--native-probe` 会使用已安装的 NDK 29 编译四 ABI 小型 JNI 库，并强制保护它；常规场景增至 546 项断言。另将自有测试包的缓存库替换成目录，要求 SO 准备任务异常阻断启动且不进入 Activity，再装回基线修复缓存并验证恢复；不改写业务应用数据。仅构建时不能视为这些故障场景已执行。 追加 `--native-assets` 会加密小型资源，并用 JNI 的 AAsset 接口读取，验证运行时汇合后的 Native overlay 激活顺序，以及 Activity 覆盖 getAssets 并调用 super 的资源桥；每个常规场景增至 547 项断言。
 
 加载器复制优化的检查为 `shield-stub` 的 `testReleaseUnitTest` 与 `cargo test --manifest-path shield-stub/src/main/rust/Cargo.toml bin_loader`：前者检查完整 ZIP 字节及伪造长度拒绝，后者检查借用密文原地址、v5/v6 全部截断位置和原认证往返。`MOCIKA_RUNTIME_PROFILE=1` 的诊断构建可输出冷解密和缓存命中阶段的 Java/Native 堆分配观测；发布性能对照使用未启用诊断的资源，堆分配数也不等于 PSS 或泄漏结论。
 
 同一显式开关也编入 Native 阶段计时：`MOCIKA_PVM2_PROFILE` 日志按 DEX/方法索引汇总，总调用数每增加 256 次输出一次；不输出业务参数、方法名或解密材料。`acquire_ns` 包含锁等待、`decrypt_ns` 和 `parse_ns`；`execute_ns` 包含 `resolve_ns`，`release_ns` 包含归还锁等待与清理，所以各列不能直接相加。递归调用的外层时间包含内层执行，表按进程汇总并限制为 1024 个方法；顺序阶段与并发阶段需分别解读。诊断计时本身有开销，发布资源必须取消开关重新构建并确认不存在该日志标记。
 
 `MOCIKA_RUNTIME_PROFILE=1 python3 tests/scripts/check-pvm2-runtime.py` 在宿主检查阶段计时、嵌套作用域恢复及原有清理语义；普通命令验证不带探针的代码。检查还用 Java JCE 独立生成 73 组 AES-GCM/CTR 向量，覆盖空输入、块边界和大镜像，验证加解密及原地处理一致，以及错误密钥、nonce、密文、标签被拒绝且失败不写输出。GCM 另检查空密钥指针、输出容量不足和长度加法溢出被拒绝；轮密钥仅在单次调用内复用并清理，不设跨调用缓存。
+
+Native 明文缓存的流式摘要检查：`python3 tests/scripts/check-native-cache-digest.py --sdk /path/to/sdk`。它编译实际缓存类，在 24 MiB Java 堆下验证 32 MiB 输入、8/64 KiB 分块边界、截断/超额/大小上限拒绝，以及四 ABI、split APK 和解压目录查找；还验证有界并行摘要不复用旧值、不丢项，排除缺失与超限文件，空任务正常结束。清单检查使用测试 HMAC 适配器，执行实际 Java 读写逻辑，拒绝改写摘要、旧无认证清单和跨 ABI 目录重放；实际 Native 密码实现的固定向量另由 `cargo test --manifest-path shield-stub/src/main/rust/Cargo.toml native_so::tests -- --test-threads=1` 验证。不安装设备，也不替代 JNI、真机启动和性能对照。
 
 ## Native VMP 构建证据
 

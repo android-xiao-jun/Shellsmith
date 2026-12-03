@@ -22,6 +22,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from runtime_plaintext_probe import list_plaintext
+
 
 def adb(serial: str, *args: str, timeout: int = 120, check: bool = False) -> subprocess.CompletedProcess:
     return subprocess.run(
@@ -73,22 +75,6 @@ def startup(serial: str, package: str, activity: str) -> dict:
         "stdout": result.stdout[-4000:],
         "stderr": result.stderr[-4000:],
     }
-
-
-def plaintext_files(serial: str, package: str) -> list[dict]:
-    command = (
-        "find . -type f \\( -name '*.dex' -o -name '*.so' -o -name '*.rtap' "
-        "-o -name '*.txt' -o -name '*.bin' \\) -print 2>/dev/null"
-    )
-    result = adb(serial, "shell", "run-as", package, "sh", "-c", command)
-    if result.returncode != 0:
-        return [{"error": result.stderr.strip() or "run-as failed"}]
-    output = []
-    for path in sorted({line.strip() for line in result.stdout.splitlines() if line.strip()}):
-        stat = adb(serial, "shell", "run-as", package, "stat", "-c", "%s", path)
-        size = int(stat.stdout.strip()) if stat.returncode == 0 and stat.stdout.strip().isdigit() else None
-        output.append({"path": path, "size_bytes": size})
-    return output
 
 
 def main() -> int:
@@ -145,7 +131,7 @@ def main() -> int:
         "apk": apk_info,
         "pid": pid.stdout.strip(),
         "pss_kb": pss(args.serial, args.package),
-        "plaintext_files": plaintext_files(args.serial, args.package),
+        "plaintext_files": list_plaintext(args.serial, args.package),
         "steps": steps,
         "logcat_sha256": hashlib.sha256(logcat.stdout.encode()).hexdigest(),
         "logcat_tail": logcat.stdout[-8000:],

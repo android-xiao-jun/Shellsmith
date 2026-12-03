@@ -59,7 +59,7 @@ jobs:
           run_checks=false
           while IFS= read -r changed_file; do
             case "$changed_file" in
-              docs/*|*.md|LICENSE|LICENSE.*)
+              docs/*|*.md|LICENSE|LICENSE.*|website/*|.github/workflows/pages.yml)
                 ;;
               *)
                 run_checks=true
@@ -107,15 +107,15 @@ jobs:
       - name: 运行融合核心测试
         run: make test-fusion
 
-      - name: 检查发布验收文档和 Issue 台账
+      - name: 检查现行文档与发布门禁
         shell: bash
         run: |
           set -euo pipefail
-          test -s docs/process/issue-ledger.md
-          test -s docs/process/compatibility-matrix.md
-          test -s docs/process/release-acceptance-fusion.md
-          grep -q 'DEXB v6' docs/process/release-acceptance-fusion.md
+          test -s docs/process/test-checklist.md
+          test -s docs/evidence/README.md
+          grep -q 'DEXB v6' docs/process/test-checklist.md
           grep -q 'preflight-only' docs/usage.md
+          bash scripts/check-evidence-ready.sh --baseline
 
   ios-core:
     name: iOS 核心与 Xcode ${{ matrix.xcode }} 归档
@@ -236,6 +236,12 @@ jobs:
 
       - name: 运行证据脚本测试
         run: python3 -m unittest discover -s scripts/tests -p 'test_evidence_*.py' -v
+
+      - name: 检查明文采样与远端参数边界
+        run: |
+          python3 tests/scripts/check-runtime-plaintext-probe.py
+          python3 tests/scripts/check-memory-required-resources.py
+          python3 tests/scripts/check-pvm2-bridge.py
 
       - name: 运行恢复基准冒烟
         run: |

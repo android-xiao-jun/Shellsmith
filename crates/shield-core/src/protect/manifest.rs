@@ -129,16 +129,69 @@ pub(crate) fn modify_manifest(
     Ok(())
 }
 
+/// 大型多 DEX 包在 API 28 等低堆设备上，壳的解包峰值可能超过默认堆。
+/// 仅当 DEX 总量较大时补 `android:largeHeap="true"`，避免影响普通小包。
+pub(crate) fn configure_large_heap(apk_dir: &Path, policy: Option<bool>) -> Result<bool> {
+    if policy == Some(false) {
+        return Ok(false);
+    }
+    const LARGE_DEX_BYTES: u64 = 16 * 1024 * 1024;
+    let mut total = 0u64;
+    for entry in fs::read_dir(apk_dir).context("读取 APK 解包目录失败")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("classes") && name.ends_with(".dex") {
+            total = total.saturating_add(entry.metadata()?.len());
+        }
+    }
+    if policy != Some(true) && total < LARGE_DEX_BYTES {
+        return Ok(false);
+    }
+    let manifest_path = apk_dir.join("AndroidManifest.xml");
+    let content = fs::read_to_string(&manifest_path).context("读取 AndroidManifest.xml 失败")?;
+    if content.contains("android:largeHeap") {
+        return Ok(false);
+    }
+    let app_tag_start = content
+        .find("<application")
+        .context("AndroidManifest.xml 中未找到 <application> 标签")?;
+    let app_tag_end = find_tag_end(&content, app_tag_start)
+        .context("AndroidManifest.xml <application> 标签未正常关闭")?;
+    let app_tag = &content[app_tag_start..app_tag_end];
+    let new_app_tag = set_xml_attr(app_tag, "android:largeHeap", "true");
+    let result = format!(
+        "{}{}{}",
+        &content[..app_tag_start],
+        new_app_tag,
+        &content[app_tag_end..]
+    );
+    fs::write(&manifest_path, result).context("写入 AndroidManifest.xml 失败")?;
+    Ok(true)
+}
+
 pub(crate) fn add_cache_identity(apk_dir: &Path, identity: &CacheIdentity) -> Result<()> {
     let manifest_path = apk_dir.join("AndroidManifest.xml");
     let content = fs::read_to_string(&manifest_path).context("读取 AndroidManifest.xml 失败")?;
     let close = content
         .rfind("</application>")
         .context("AndroidManifest.xml 中未找到 </application>")?;
-    let metadata = format!(
+    anyhow::ensure!(
+        !content.contains("dev.mocika.shield.CACHE_RUNTIME_SHA256"),
+        "原 APK 已占用运行时载荷摘要字段"
+    );
+    let mut metadata = format!(
         "\n        <meta-data android:name=\"dev.mocika.shield.CACHE_SCHEMA\" android:value=\"{}\" />\n        <meta-data android:name=\"dev.mocika.shield.CACHE_DEX_COUNT\" android:value=\"{}\" />\n        <meta-data android:name=\"dev.mocika.shield.CACHE_ROOT_SHA256\" android:value=\"{}\" />\n    ",
         identity.schema, identity.dex_count, identity.root_sha256
     );
+    let runtime = apk_dir.join(crate::dex_packer::RUNTIME_SIDECAR_PATH);
+    if runtime.is_file() {
+        use sha2::{Digest, Sha256};
+        metadata.push_str(&format!(
+            "\n        <meta-data android:name=\"dev.mocika.shield.CACHE_RUNTIME_SHA256\" android:value=\"{:x}\" />\n",
+            Sha256::digest(fs::read(runtime)?)
+        ));
+    }
     let result = format!("{}{}{}", &content[..close], metadata, &content[close..]);
     fs::write(manifest_path, result).context("写入缓存身份到 AndroidManifest.xml 失败")
 }
@@ -196,12 +249,35 @@ pub(crate) fn configure_byos(apk_dir: &Path, auth: crate::ByosAuth) -> Result<()
         );
     }
     // Android 11+ 的包可见性限制会影响 SDK 对 Play 商店的签名检查。
-    if auth == crate::ByosAuth::PlayIntegrity && !content.contains("\"com.android.vending\"") {
-        let query = "<package android:name=\"com.android.vending\" />";
+    if auth == crate::ByosAuth::PlayIntegrity {
+        add_query_package(&mut content, "com.android.vending")?;
+    }
+    fs::write(path, content)?;
+    Ok(())
+}
+
+pub(crate) fn configure_offline_keys(apk_dir: &Path) -> Result<()> {
+    let path = apk_dir.join("AndroidManifest.xml");
+    let mut content = fs::read_to_string(&path)?;
+    let close = content
+        .rfind("</application>")
+        .context("Manifest 缺少 application")?;
+    content.insert_str(
+        close,
+        "<meta-data android:name=\"dev.mocika.shield.OFFLINE_KEYS\" android:value=\"true\" />\n",
+    );
+    add_query_package(&mut content, crate::offline_key::PROVIDER_PACKAGE)?;
+    fs::write(path, content)?;
+    Ok(())
+}
+
+fn add_query_package(content: &mut String, package: &str) -> Result<()> {
+    if !content.contains(&format!("\"{package}\"")) {
+        let query = format!("<package android:name=\"{package}\" />");
         if let Some(close) = content.rfind("</queries>") {
-            content.insert_str(close, query);
+            content.insert_str(close, &query);
         } else if let Some(start) = content.find("<queries") {
-            let end = find_tag_end(&content, start).context("Manifest queries 标签无效")?;
+            let end = find_tag_end(content, start).context("Manifest queries 标签无效")?;
             anyhow::ensure!(
                 content[start..end].trim_end().ends_with("/>"),
                 "Manifest queries 标签未闭合"
@@ -214,26 +290,72 @@ pub(crate) fn configure_byos(apk_dir: &Path, auth: crate::ByosAuth) -> Result<()
             content.insert_str(start, &format!("<queries>{query}</queries>\n"));
         }
     }
+    Ok(())
+}
+
+pub(crate) fn configure_key_source(
+    apk_dir: &Path,
+    auth: Option<crate::ByosAuth>,
+    risk_events: bool,
+) -> Result<()> {
+    let path = apk_dir.join("AndroidManifest.xml");
+    let mut content = fs::read_to_string(&path)?;
+    anyhow::ensure!(
+        !content.contains("dev.mocika.shield.KEY_SOURCE")
+            && !content.contains("dev.mocika.shield.RISK_PROTOCOL")
+            && !apk_dir.join("assets/shellsmith-risk-v1.json").exists(),
+        "原 APK 已占用 Shellsmith 密钥来源或风险协议配置"
+    );
+    let close = content
+        .rfind("</application>")
+        .context("Manifest 缺少 application")?;
+    let source = if auth.is_some() { "byos" } else { "local" };
+    let protocol = u8::from(risk_events && auth == Some(crate::ByosAuth::DeviceApproval));
+    content.insert_str(close, &format!("<meta-data android:name=\"dev.mocika.shield.KEY_SOURCE\" android:value=\"{source}\" />\n<meta-data android:name=\"dev.mocika.shield.RISK_PROTOCOL\" android:value=\"{protocol}\" />\n"));
     fs::write(path, content)?;
     Ok(())
 }
 
-pub(crate) fn add_memory_payload_metrics(apk_dir: &Path, identity: &CacheIdentity) -> Result<()> {
+pub(crate) fn add_memory_payload_metrics(
+    apk_dir: &Path,
+    identity: &CacheIdentity,
+    required: bool,
+    native_memory: bool,
+) -> Result<()> {
+    if required {
+        require_memory_sdk(apk_dir)?;
+    }
     let manifest_path = apk_dir.join("AndroidManifest.xml");
     let content = fs::read_to_string(&manifest_path).context("读取 AndroidManifest.xml 失败")?;
     const FIELD: &str = "dev.mocika.shield.PAYLOAD_DEX_BYTES";
-    if content.contains(FIELD) {
+    const REQUIRED: &str = "dev.mocika.shield.MEMORY_DEX_REQUIRED";
+    const NATIVE: &str = "dev.mocika.shield.NATIVE_MEMORY";
+    if content.contains(FIELD) || content.contains(REQUIRED) || content.contains(NATIVE) {
         anyhow::bail!("原 APK 已占用 Shellsmith 载荷大小字段，无法安全写入内存预算数据");
     }
     let close = content
         .rfind("</application>")
         .context("AndroidManifest.xml 中未找到 </application>")?;
     let metadata = format!(
-        "\n        <meta-data android:name=\"{FIELD}\" android:value=\"bytes:{}\" />\n    ",
+        "\n        <meta-data android:name=\"{FIELD}\" android:value=\"bytes:{}\" />\n        <meta-data android:name=\"{REQUIRED}\" android:value=\"{required}\" />\n        <meta-data android:name=\"{NATIVE}\" android:value=\"{native_memory}\" />\n    ",
         identity.total_dex_bytes
     );
     let result = format!("{}{}{}", &content[..close], metadata, &content[close..]);
     fs::write(manifest_path, result).context("写入内存预算元数据到 AndroidManifest.xml 失败")
+}
+
+pub(crate) fn require_memory_sdk(apk_dir: &Path) -> Result<()> {
+    let config = fs::read_to_string(apk_dir.join("apktool.yml"))?;
+    let min_api = config.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("minSdkVersion:")
+            .and_then(|v| v.trim().trim_matches(['\'', '"']).parse::<u32>().ok())
+    });
+    anyhow::ensure!(
+        min_api.is_some_and(|api| api >= 31),
+        "必须内存加载要求输入 APK 的 minSdkVersion 至少为 31"
+    );
+    Ok(())
 }
 
 /// 写入各 ABI 壳库的明文摘要，供运行时在加载原生库前比对。
@@ -352,6 +474,25 @@ fn remove_xml_attr(tag: &str, attr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 密钥来源和风险协议按实际模式与运行时能力写入() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("AndroidManifest.xml");
+        for (auth, supported, source, protocol) in [
+            (None, false, "local", 0),
+            (Some(crate::ByosAuth::DeviceApproval), false, "byos", 0),
+            (Some(crate::ByosAuth::DeviceApproval), true, "byos", 1),
+            (Some(crate::ByosAuth::PlayIntegrity), false, "byos", 0),
+        ] {
+            fs::write(&path, "<manifest><application></application></manifest>").unwrap();
+            configure_key_source(dir.path(), auth, supported).unwrap();
+            let result = fs::read_to_string(&path).unwrap();
+            assert!(result.contains(&format!("KEY_SOURCE\" android:value=\"{source}\"")));
+            assert!(result.contains(&format!("RISK_PROTOCOL\" android:value=\"{protocol}\"")));
+            assert!(configure_key_source(dir.path(), auth, supported).is_err());
+        }
+    }
 
     #[test]
     fn byos_requires_supported_sdk_and_adds_permission_once() {
@@ -738,11 +879,28 @@ mod tests {
             root_sha256: "a".repeat(64),
         };
 
-        add_memory_payload_metrics(dir.path(), &identity).unwrap();
+        add_memory_payload_metrics(dir.path(), &identity, false, false).unwrap();
 
         let result = fs::read_to_string(dir.path().join("AndroidManifest.xml")).unwrap();
         assert!(result.contains("dev.mocika.shield.PAYLOAD_DEX_BYTES"));
         assert!(result.contains("bytes:118489088"));
+        for min_api in [24, 30, 31, 35] {
+            let original = "<manifest><application></application></manifest>";
+            fs::write(dir.path().join("AndroidManifest.xml"), original).unwrap();
+            fs::write(
+                dir.path().join("apktool.yml"),
+                format!("sdkInfo:\n  minSdkVersion: '{min_api}'\n"),
+            )
+            .unwrap();
+            let result = add_memory_payload_metrics(dir.path(), &identity, true, false);
+            assert_eq!(result.is_ok(), min_api >= 31);
+            let manifest = fs::read_to_string(dir.path().join("AndroidManifest.xml")).unwrap();
+            if min_api < 31 {
+                assert_eq!(manifest, original);
+            } else {
+                assert!(manifest.contains("MEMORY_DEX_REQUIRED\" android:value=\"true\""));
+            }
+        }
     }
 
     #[test]
@@ -758,5 +916,69 @@ mod tests {
         assert!(result.contains("dev.mocika.shield.XOP_PVM2"));
         assert!(result.contains("android:value=\"true\""));
         assert!(add_xop_pvm2_marker(dir.path()).is_err());
+    }
+    #[test]
+    fn 大型多_dex_自动补_large_heap() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("classes.dex"),
+            vec![0u8; 16 * 1024 * 1024 + 1],
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("AndroidManifest.xml"),
+            "<manifest><application android:name=\"X\"></application></manifest>",
+        )
+        .unwrap();
+        assert!(configure_large_heap(dir.path(), None).unwrap());
+        let result = fs::read_to_string(dir.path().join("AndroidManifest.xml")).unwrap();
+        assert!(result.contains("android:largeHeap=\"true\""));
+        assert!(!configure_large_heap(dir.path(), None).unwrap());
+
+        let small = tempfile::tempdir().unwrap();
+        fs::write(small.path().join("classes.dex"), vec![0u8; 1024]).unwrap();
+        fs::write(
+            small.path().join("AndroidManifest.xml"),
+            "<manifest><application></application></manifest>",
+        )
+        .unwrap();
+        assert!(!configure_large_heap(small.path(), None).unwrap());
+        assert!(
+            !fs::read_to_string(small.path().join("AndroidManifest.xml"))
+                .unwrap()
+                .contains("largeHeap")
+        );
+
+        let forced = tempfile::tempdir().unwrap();
+        fs::write(forced.path().join("classes.dex"), vec![0u8; 1024]).unwrap();
+        fs::write(
+            forced.path().join("AndroidManifest.xml"),
+            "<manifest><application></application></manifest>",
+        )
+        .unwrap();
+        assert!(configure_large_heap(forced.path(), Some(true)).unwrap());
+        assert!(
+            fs::read_to_string(forced.path().join("AndroidManifest.xml"))
+                .unwrap()
+                .contains("android:largeHeap=\"true\"")
+        );
+
+        let disabled = tempfile::tempdir().unwrap();
+        fs::write(
+            disabled.path().join("classes.dex"),
+            vec![0u8; 16 * 1024 * 1024 + 1],
+        )
+        .unwrap();
+        fs::write(
+            disabled.path().join("AndroidManifest.xml"),
+            "<manifest><application></application></manifest>",
+        )
+        .unwrap();
+        assert!(!configure_large_heap(disabled.path(), Some(false)).unwrap());
+        assert!(
+            !fs::read_to_string(disabled.path().join("AndroidManifest.xml"))
+                .unwrap()
+                .contains("largeHeap")
+        );
     }
 }

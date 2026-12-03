@@ -131,7 +131,7 @@ test "$(hash_stream < "$FINAL")" = "$FINAL_HASH_BEFORE"
 
 unzip -p "$FINAL" classes.dex > "$WORK/classes.dex"
 LC_ALL=C grep -a -q 'MSHD' "$WORK/classes.dex"
-ARM64_STUB_LIBRARIES="$(unzip -Z1 "$FINAL" | awk '$0 ~ /^lib\/arm64-v8a\/libmodule[a-z]+\.so$/')"
+ARM64_STUB_LIBRARIES="$(unzip -Z1 "$FINAL" | awk '$0 ~ /^lib\/arm64-v8a\/libmodular[a-z]+\.so$/')"
 if [[ "$(printf '%s\n' "$ARM64_STUB_LIBRARIES" | awk 'NF { count++ } END { print count + 0 }')" != "1" ]]; then
   echo "arm64-v8a 目录未包含唯一的任务级 Native 别名库：" >&2
   printf '%s\n' "$ARM64_STUB_LIBRARIES" >&2
@@ -164,7 +164,7 @@ if [ -z "$NATIVE_INTEGRITY" ]; then
   exit 1
 fi
 for abi in arm64-v8a armeabi-v7a x86 x86_64; do
-  alias_path="$(unzip -Z1 "$FINAL" | awk -v abi="$abi" '$0 ~ ("^lib/" abi "/libmodule[a-z]+\\.so$") { print; exit }')"
+  alias_path="$(unzip -Z1 "$FINAL" | awk -v abi="$abi" '$0 ~ ("^lib/" abi "/libmodular[a-z]+\\.so$") { print; exit }')"
   if [ -z "$alias_path" ]; then
     echo "最终 APK 缺少 $abi 壳库别名，无法复验 NATIVE_INTEGRITY" >&2
     exit 1
@@ -184,7 +184,7 @@ if [[ "${PVM2_STRICT_TEST:-0}" == "1" ]]; then
     exit 1
   fi
   unzip -p "$FINAL" assets/protector/mocika-sokeys.bin > "$WORK/mocika-sokeys.bin"
-  LC_ALL=C grep -a -q '^PSO2' "$WORK/mocika-sokeys.bin"
+  LC_ALL=C grep -a -q '^PSO4' "$WORK/mocika-sokeys.bin"
 fi
 
 if [ "$EXTRACT_NATIVE_LIBS" = "false" ]; then

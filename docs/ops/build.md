@@ -1,12 +1,10 @@
 # Shellsmith — 编译指南
 
-## 环境要求
-
-详细环境配置见 [environment.md](environment.md)。
+## 开发环境
 
 | 工具 | 版本要求 | 说明 |
 |------|----------|------|
-| Rust | 1.70+ | 含 rustup |
+| Rust | 与 CI 工具链一致 | 使用 rustup；API 19 另用 1.77.2 |
 | Java / JDK | 17+ | 必须为完整 JDK，且 `java`、`javac`、`keytool` 均需在 PATH |
 | Android SDK | Platform 35 | 需设置 `ANDROID_HOME` |
 | Android build-tools | 35.0.0 | 提供 `d8` 等 Android 构建工具 |
@@ -17,6 +15,37 @@
 | Xcode | 完整 Xcode，iOS 13+ SDK | 仅 macOS iOS Archive/导出需要；Command Line Tools 不够 |
 
 ---
+
+### Linux 构建依赖
+
+Linux 下构建 Tauri 桌面包时，除 Rust / Node.js / Java / Android SDK 外，还需要系统包：
+
+```bash
+sudo apt update
+sudo apt install -y \
+  build-essential \
+  curl \
+  wget \
+  file \
+  libwebkit2gtk-4.1-dev \
+  libgtk-3-dev \
+  libxdo-dev \
+  libayatana-appindicator3-dev \
+  librsvg2-dev \
+  libssl-dev \
+  pkg-config \
+  patchelf \
+  libfuse2
+```
+
+- `file`、`wget`：Tauri / linuxdeploy 在 AppImage 打包流程中会用到
+- `libxdo-dev`、`librsvg2-dev`：属于 Tauri 官方 Linux 前置依赖
+- `libfuse2`：用于 AppImage 运行时兼容，CI 也保持安装
+- 发布构建建议使用 Ubuntu 22.04 或 Debian 12 作为基线，避免把 glibc 要求抬高
+
+### Windows 构建环境
+
+Windows 发布必须在原生 MSVC 环境完成。在已安装 Scoop 的主机，从仓库根目录执行 `scripts/setup-windows-dev.ps1`；Visual Studio Build Tools 的 C++ 桌面工作负载需手动安装。确认完整 JDK 17、Node.js 22+、Android SDK/NDK、NSIS 与 Rust targets 可用，再运行 `scripts/release-windows.ps1`。发布脚本会检查依赖，不以 Linux/macOS 交叉编译代替 Windows 原生验证。
 
 ## 快速开始（Makefile）
 
@@ -105,7 +134,7 @@ make build-gui
 # 等价于：cd apps/shield-gui && cargo tauri build --no-bundle
 ```
 
-Linux 首次构建前请先安装 Tauri 所需系统依赖，见 [environment.md](environment.md#linux-构建依赖)。
+Linux 首次构建前请先安装 Tauri 所需系统依赖，见 [environment.md](build.md#linux-构建依赖)。
 
 输出（Linux / macOS）：`target/release/mocika-shield`
 输出（Windows）：`target\\release\\mocika-shield.exe`
@@ -192,6 +221,20 @@ Shellsmith-x.y.z/
 
 ---
 
+## Android 4.4 工控构建
+
+标准资源使用 NDK `29.0.14206865`；API 19 资源固定使用 NDK r25c `25.2.9519653`、Rust `1.77.2` 和独立的 `shield-stub/compat/api19-rust/Cargo.toml`/版本 3 锁文件，引用同一份生产源码。目标只包含 `armeabi-v7a`/NEON，不能混入现代 ARM64/x86 库，也不降低原应用自身的最低系统要求。
+
+缺少工具链、目标或 ELF/API19 审计失败时不生成兼容包，不将标准资源复制改名为 `resources-api19.zip`。自定义 NDK 可用 `ANDROID_NDK_API19_ROOT`，仍须精确匹配 r25c。新增 Native 依赖后执行：
+
+```bash
+bash scripts/verify-android-api19-native.sh
+ANDROID_SERIAL=目标设备 tests/scripts/run-api19-native-probe.sh
+ANDROID_SERIAL=目标设备 tests/scripts/run-api19-protect-e2e.sh
+```
+
+产物位于 `shield-stub/build/experiments/api19/`。工控 GUI 选择、Dalvik 多 DEX、真实 Application、首次/缓存启动、清数据及同签升级均按声明设备范围验收；ARMv7/NEON 的证据不能外推到非 NEON 或其他硬件业务。
+
 ## 常见问题
 
 ### cargo-ndk / tauri-cli / npm 未安装
@@ -209,7 +252,7 @@ Windows 发布脚本会自动检测并安装缺失的 cargo 工具。
 
 这通常不是代码问题，而是 Linux Tauri / AppImage 打包依赖不完整。
 
-优先检查是否已安装 [environment.md](environment.md#linux-构建依赖) 中列出的系统包，尤其是：
+优先检查是否已安装 [environment.md](build.md#linux-构建依赖) 中列出的系统包，尤其是：
 
 - `file`
 - `wget`
@@ -237,14 +280,6 @@ MOCIKA_RUST_TOOLCHAIN=stable \
 MOCIKA_GRADLE_BIN=/path/to/gradle \
   ./scripts/build-stub.sh
 ```
-
-API19 兼容资源不会因为存在标准 `resources.zip` 就自动生成。必须同时提供
-`NDK r25c (25.2.9519653)`、Rust `1.77.2` 的 `armv7-linux-androideabi` target，
-并通过 ELF/API19 审计；也可以用 `ANDROID_NDK_API19_ROOT` 指向自定义 NDK 目录，脚本
-仍会校验 `source.properties` 的精确版本。缺少任一条件时构建失败关闭，不会把标准包
-复制或改名为 `resources-api19.zip`。
-
-`MOCIKA_RUST_TOOLCHAIN` 用于解决系统默认 `cargo` 与 rustup Android target 不一致的问题。API19 资源仍必须通过 r25c（25.2.9519653）和 Rust 1.77.2 的 ELF 审计；如果本机缺少这两个版本，脚本应失败并保留原因，不能复用标准 `.so` 冒充兼容包。
 
 ### Rust 目标未安装
 
@@ -276,3 +311,9 @@ scoop install make
 
 VirtualBox 共享文件夹等场景下 `current_exe()` 可能返回 `\\?\UNC\...` 格式路径。
 代码已通过 `dunce` crate 自动规范化，无需手动处理。
+
+### Stub DEX 结构预算
+
+`make audit-stub-dex` 使用 `scripts/stub-dex-limits.json` 检查字节数、类、方法、字段和字符串。1.12.0 新增 Native 缓存认证、ELF 内存布局与包外密钥接入后，Linux 干净构建的标准 Stub 为 78,036 字节、43 类、641 方法、151 字段、939 字符串；已完成真机业务与性能验收的固定资源为 78,040 字节，其余四项相同。
+
+本轮按新增功能更新结构预算为 80,000 字节、44 类、650 方法、155 字段、960 字符串，保留小幅构建差异余量。结构超限仍阻断构建；启动 20% 和 PSS 30 MiB 的性能门禁保持独立，不以修改结构预算替代性能验收。

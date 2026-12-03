@@ -21,12 +21,26 @@ public final class Pvm2ProtectionCheck {
 
     public static void main(String[] args) throws Exception {
         Path root = Path.of(args[0]);
+        checkAssetCallsites(root);
+        checkSoIntegrityTable();
         checkInstructionBoundaries(root);
         checkStaticZeroArgTrampoline();
         checkEmptyResourceTable(root);
         checkZeroMethodReports(root);
         checkMethodCompatibility(root);
         checkInheritedExceptions(root);
+        Path collision = Files.createDirectory(root.resolve("native-bridge-collision"));
+        writeClasses(collision.resolve("classes3.dex"), List.of(calculationOwner(
+                "Lfixture/Allowed;", "Ljava/lang/Object;", List.of(), List.of())));
+        PackerMain.rejectMemoryBridgeCollision(collision.toFile());
+        writeClasses(collision.resolve("classes3.dex"), List.of(calculationOwner(
+                "Ldev/mocika/shield/memory/NativeBootstrap;", "Ljava/lang/Object;", List.of(), List.of())));
+        try {
+            PackerMain.rejectMemoryBridgeCollision(collision.toFile());
+            throw new AssertionError("未拒绝内存加载桥类名冲突");
+        } catch (IllegalArgumentException expected) {
+            assert expected.getMessage().contains("加载桥类");
+        }
         Path dex = Files.createDirectory(root.resolve("dex"));
         fixture(dex.resolve("classes.dex"));
         fixture(dex.resolve("classes3.dex"));
@@ -114,6 +128,34 @@ public final class Pvm2ProtectionCheck {
         try { Pvm2Report.authenticateImage(key, nonce, ciphertext, plain.length, Pvm2Report.sha256(plain), true); throw new AssertionError("未拒绝篡改密文"); }
         catch (javax.crypto.AEADBadTagException expected) { }
         System.out.println("PVM2 通用检查通过：重载、精确选择、跨模块、非连续 DEX、完整跳板篡改、跳过与关键方法失败关闭");
+    }
+
+    private static void checkSoIntegrityTable() throws Exception {
+        byte[] wrap = new byte[16];
+        BusinessSoProtector.Entry entry = new BusinessSoProtector.Entry("libtest.so", new byte[16]);
+        entry.ciphertextHashes.add(java.security.MessageDigest.getInstance("SHA-256").digest(new byte[]{1}));
+        entry.ciphertextHashes.add(java.security.MessageDigest.getInstance("SHA-256").digest(new byte[]{2}));
+        byte[] blob = BusinessSoProtector.buildFunctionSokeysBlob(List.of(entry), wrap);
+        assert Arrays.equals(Arrays.copyOf(blob, 4), new byte[]{'P','S','O','4'});
+        javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(javax.crypto.Cipher.DECRYPT_MODE, new javax.crypto.spec.SecretKeySpec(wrap, "AES"),
+                new javax.crypto.spec.GCMParameterSpec(128, Arrays.copyOfRange(blob, 4, 16)));
+        var table = java.nio.ByteBuffer.wrap(cipher.doFinal(blob, 16, blob.length - 16))
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        byte[] marker = new byte[4]; table.get(marker);
+        assert Arrays.equals(marker, new byte[]{'P','S','O','4'});
+        assert table.getInt() == 1;
+        byte[] name = new byte[Short.toUnsignedInt(table.getShort())]; table.get(name);
+        assert new String(name, java.nio.charset.StandardCharsets.UTF_8).equals("libtest.so");
+        byte[] key = new byte[16]; table.get(key); assert Arrays.equals(key, entry.key);
+        assert Short.toUnsignedInt(table.getShort()) == 2;
+        for (byte[] expected : entry.ciphertextHashes) {
+            byte[] hash = new byte[32]; table.get(hash); assert Arrays.equals(hash, expected);
+        }
+        assert !table.hasRemaining();
+        entry.ciphertextHashes.clear();
+        try { BusinessSoProtector.buildFunctionSokeysBlob(List.of(entry), wrap); throw new AssertionError(); }
+        catch (IllegalArgumentException expected) { }
     }
 
     private static void run(Path dex, Path config, Path code, Path report, boolean prefixes) throws Exception {
@@ -276,6 +318,44 @@ public final class Pvm2ProtectionCheck {
         System.out.println("继承与异常兼容：跨 DEX/包外父类/接口的 14 个虚方法、4 个异常方法全部完成转换及产物验证，3 个初始化器保留");
     }
 
+    private static void checkAssetCallsites(Path root) throws Exception {
+        Path work = Files.createDirectory(root.resolve("asset-inheritance"));
+        String child = "Lfixture/AssetActivity;", base = "Lfixture/AssetBase;";
+        String resources = "Lfixture/AssetResources;", manager = "Landroid/content/res/AssetManager;";
+        List<String> owners = List.of(child, resources, "Landroid/app/Activity;",
+                "Landroid/content/ContextWrapper;", base, "Lfixture/Unrelated;", base, base);
+        List<ImmutableMethod> methods = new ArrayList<>();
+        for (int i = 0; i < owners.size(); i++) {
+            var target = new ImmutableMethodReference(owners.get(i), "getAssets", List.of(), manager);
+            Instruction invoke = i == 1
+                    ? new ImmutableInstruction3rc(Opcode.INVOKE_VIRTUAL_RANGE, 0, 1, target)
+                    : new ImmutableInstruction35c(i == 6 ? Opcode.INVOKE_SUPER : i == 7 ? Opcode.INVOKE_STATIC : Opcode.INVOKE_VIRTUAL,
+                            1, 0, 0, 0, 0, 0, target);
+            methods.add(new ImmutableMethod(child, "read" + i, List.of(), "V", 1, Set.of(), Set.of(),
+                    new ImmutableMethodImplementation(1, List.of(invoke, new ImmutableInstruction10x(Opcode.RETURN_VOID)), List.of(), List.of())));
+        }
+        Path first = work.resolve("classes.dex"), second = work.resolve("classes2.dex");
+        writeClasses(first, List.of(calculationOwner(child, base, List.of(), methods)));
+        writeClasses(second, List.of(calculationOwner(base, "Landroid/app/Activity;", List.of(), List.of()),
+                calculationOwner(resources, "Landroid/content/res/Resources;", List.of(), List.of())));
+        int count = AssetCallsiteRewriter.rewrite(List.of(first.toFile(), second.toFile()), BRIDGE, "open");
+        assert count == 5 : count;
+        for (var cls : UiCallsiteRewriter.read(first).getClasses()) for (var method : cls.getMethods()) {
+            int index = Integer.parseInt(method.getName().substring(4));
+            var instruction = method.getImplementation().getInstructions().iterator().next();
+            var target = (com.android.tools.smali.dexlib2.iface.reference.MethodReference)((ReferenceInstruction)instruction).getReference();
+            if (index < 5) {
+                assert target.getDefiningClass().equals(BRIDGE) && target.getName().equals("assets");
+                assert target.getParameterTypes().equals(List.of(index == 1 ? "Landroid/content/res/Resources;" : "Landroid/content/Context;"));
+                assert instruction.getOpcode() == (index == 1 ? Opcode.INVOKE_STATIC_RANGE : Opcode.INVOKE_STATIC);
+            } else {
+                assert target.getDefiningClass().equals(owners.get(index)) && target.getName().equals("getAssets");
+                assert instruction.getOpcode() == (index == 6 ? Opcode.INVOKE_SUPER : index == 7 ? Opcode.INVOKE_STATIC : Opcode.INVOKE_VIRTUAL);
+            }
+        }
+        System.out.println("资源桥继承检查通过：跨 DEX、Activity/ContextWrapper、Resources、range、无关同名方法及 super/static 分派");
+    }
+
     private static void writeClasses(Path path, List<ImmutableClassDef> classes) throws Exception {
         DexPool pool = new DexPool(Opcodes.getDefault());
         for (var cls : classes) pool.internClass(cls);
@@ -376,6 +456,14 @@ public final class Pvm2ProtectionCheck {
         assert Pvm2Compiler.tryCompile(null, expandedCode, "V", true, null, false, new String[]{"[B"})
                 .failReason.equals("compiled code too large");
         // 长度上限在编译前生效，零寄存器静态 void 合法。
+        for (int registers : new int[]{32, 33, 254, 255, 256}) {
+            var code = new com.android.dex.Code(registers, 0, 0, 0,
+                    new short[]{(short)(((registers - 1) << 8) | 0x13), 42,
+                            (short)(((registers - 1) << 8) | 0x0f)},
+                    new com.android.dex.Code.Try[0], new com.android.dex.Code.CatchHandler[0]);
+            var result = Pvm2Compiler.tryCompile(null, code, "I", true);
+            assert result.isOk() == (registers <= 254) : result.failReason; // 另留一格临时寄存器。
+        }
         for (int size : new int[]{1, 4096, 4097}) {
             short[] units = new short[size]; units[size - 1] = 0x000e;
             var code = new com.android.dex.Code(0, 0, 0, 0, units,
@@ -387,10 +475,39 @@ public final class Pvm2ProtectionCheck {
     }
 
     private static void checkMethodCompatibility(Path root) throws Exception {
+        // 数据目录内的标准库值转换可继续编译；业务调用、字段访问和平台对象仍保留兼容限制。
+        String helper = "Lfixture/data/http/SigningHelper;";
+        var upper = new ImmutableMethodReference("Ljava/lang/String;", "toUpperCase", List.of(), "Ljava/lang/String;");
+        var business = new ImmutableMethodReference(helper, "external", List.of(), "Ljava/lang/String;");
+        var context = new ImmutableMethodReference("Landroid/content/Context;", "getPackageName", List.of(), "Ljava/lang/String;");
+        var encode = new ImmutableMethodReference("Ljava/net/URLEncoder;", "encode", List.of("Ljava/lang/String;", "Ljava/lang/String;"), "Ljava/lang/String;");
+        var implicitEncoding = new ImmutableMethodReference("Ljava/net/URLEncoder;", "encode", List.of("Ljava/lang/String;"), "Ljava/lang/String;");
+        var network = new ImmutableMethodReference("Ljava/net/URL;", "toString", List.of(), "Ljava/lang/String;");
+        for (var target : List.of(upper, business, context, encode, implicitEncoding, network)) {
+            var value = new ImmutableMethod(helper, "canonical", List.of(new ImmutableMethodParameter("Ljava/lang/String;", Set.of(), "input")),
+                    "Ljava/lang/String;", 9, Set.of(), Set.of(), new ImmutableMethodImplementation(1,
+                    List.of(new ImmutableInstruction35c(Opcode.INVOKE_VIRTUAL, 1, 0, 0, 0, 0, 0, target),
+                            new ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0), new ImmutableInstruction11x(Opcode.RETURN_OBJECT, 0)), List.of(), List.of()));
+            var owner = calculationOwner(helper, "Ljava/lang/Object;", List.of(), List.of(value));
+            assert (AutoVmpPolicy.exclusionReason(owner, value) == null) == (target.equals(upper) || target.equals(encode));
+        }
         for (String reason : List.of("ui_runtime_glue", "data_resource_runtime_glue", "compiler_generated_bridge", "playback_compatibility")) {
             assert Pvm2Admission.classify(reason) == Pvm2Admission.SkipReason.compatibility;
             for (String restriction : List.of("virtual_contract", "synchronization", "exception_region", "non_leaf_instruction"))
                 assert Pvm2Admission.classify(reason + ":" + restriction) == Pvm2Admission.SkipReason.compatibility;
+        }
+        var privateCall = new ImmutableMethodReference(helper, "hex", List.of("[B"), "Ljava/lang/String;");
+        var digestWrapper = new ImmutableMethod(helper, "digest", List.of(new ImmutableMethodParameter("[B", Set.of(), "bytes")),
+                "Ljava/lang/String;", 1, Set.of(), Set.of(), new ImmutableMethodImplementation(2,
+                List.of(new ImmutableInstruction35c(Opcode.INVOKE_DIRECT, 2, 0, 1, 0, 0, 0, privateCall),
+                        new ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 1), new ImmutableInstruction11x(Opcode.RETURN_OBJECT, 1)), List.of(), List.of()));
+        for (int visibility : new int[]{1, 2}) {
+            var hex = new ImmutableMethod(helper, "hex", digestWrapper.getParameters(), "Ljava/lang/String;", visibility,
+                    Set.of(), Set.of(), new ImmutableMethodImplementation(2, List.of(
+                    new ImmutableInstruction21c(Opcode.CONST_STRING, 1, new ImmutableStringReference("hex")),
+                    new ImmutableInstruction11x(Opcode.RETURN_OBJECT, 1)), List.of(), List.of()));
+            var owner = calculationOwner(helper, "Ljava/lang/Object;", List.of(), List.of(hex, digestWrapper));
+            assert (AutoVmpPolicy.exclusionReason(owner, digestWrapper) == null) == (visibility == 2);
         }
         // 相同计算体不应因 UI、数据、资源、设备或媒体命名而整类消失。
         for (String type : List.of("Lfixture/ui/Rules;", "Lfixture/navigation/Rules;", "Lfixture/MainActivity;",

@@ -1,5 +1,21 @@
 # 发布与版本管理
 
+## 官网与文档站
+
+公开入口为 <https://kairowan.github.io/Shellsmith/>，文档在 `/Shellsmith/docs/`。`.github/workflows/pages.yml` 在官网或文档变更、正式版本发布时生成并部署网站；PR 只构建和检查，不发布。仓库 GitHub Pages 使用 GitHub Actions 作为发布来源。
+
+网站复用桌面前端已安装的 React Markdown 与 GFM 渲染依赖。正文只维护在 `docs/`，在 `website/build.mjs` 中维护导航分组；下载链接从最新正式 Release 的实际资产生成。新文档没有加入导航、站内链接或锚点失效时，检查会阻止部署。
+
+```bash
+npm ci --prefix apps/shield-gui
+node website/build.mjs
+node website/check.mjs
+node apps/shield-gui/node_modules/vite/bin/vite.js preview --outDir target/website \
+  --base /Shellsmith/ --host 127.0.0.1 --port 4173
+```
+
+本地打开 <http://127.0.0.1:4173/Shellsmith/>。生成目录为 `target/website/`，不提交生成的 HTML。网站提供静态文档、站内搜索和官方下载入口；统计和报错后台继续由既有服务承担。
+
 ## 版本号语义
 
 稳定版本号格式：`major.minor.patch`（如 `1.2.3`）。预发布版本允许 SemVer 后缀，例如 `1.2.0-rc.1`。
@@ -95,6 +111,7 @@ Pull Request 合并前必须通过以下 CI 检查：
 - `requireSignedVersion` 必须保留为 `true`，阻止清单把旧包标成新版本。草稿和预发布不更新稳定通道，已公开的版本不得覆盖，失败只重跑原草稿或提升版本号。
 - 更新签名与 Apple Developer ID / 公证、Windows Authenticode 是不同机制；当前 CI 的 macOS adhoc 模式并不等于 Apple 公证。
 - 回归入口：`cargo test -p mocika-shield`（含真实签名、篡改及伪造版本测试）、`python3 -m unittest discover -s scripts/tests -v`（含三平台清单完整性测试）。
+- macOS 安装替换与数据保留：`cargo test -p mocika-shield 正式更新器替换应用后保留旧配置与可解密证书 -- --ignored --nocapture`。该检查下载已发布的 1.10.0/1.11.0 包，用内置公钥验签后仅替换临时目录中的应用，检查旧配置、证书文件和加密凭据重读；不启动发布包 GUI，也不替代新候选的发布签名或 Apple 公证。
 
 ---
 
@@ -346,7 +363,6 @@ Rust 单元测试可以覆盖暂存提交和恢复逻辑；Windows 文件占用�
 - 下载 Release 产物后至少完成一次证书导入/创建、设为默认、签名、加固、自动签名回归
 - 解压内置 `resources.zip` 与 `resources-api19.zip`，确认只包含预期 DEX、元数据和 Native 库，不包含 `.DS_Store`、测试文件或其他本机临时产物
 
-`1.2.7` 的候选版本、设备矩阵、未决事项和正式版判断记录在[测试清单的发布前收尾审计](test-checklist.md#2026-07-29127-发布前收尾审计)中。
 
 ### 产物与命名规则
 

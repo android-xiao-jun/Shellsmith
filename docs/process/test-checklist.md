@@ -2,6 +2,21 @@
 
 本文档记录发布前和关键改动后的手动回归检查项。自动化测试不能覆盖桌面安装包、系统 Java 环境、真实 APK 安装启动等场景时，按本清单补足验证。
 
+## 保护能力升级的旧产物兼容检查
+
+升级资源保护、运行时检测、密钥授权或相关构建链前，先记录受影响的已发布版本和兼容契约，包括包内格式、签名身份、缓存、业务数据、服务接口与授权策略。按实际受影响范围选择已签名且未经重新加固的历史测试产物，记录产物摘要、构建配置和验证环境。Android 优先覆盖离线、BYOS、严格资源保护，以及改动涉及的旧系统或 AAB split。iOS 使用已有签名 IPA，涉及扩展、App Group 或 Keychain 时包含对应样本。
+
+| 场景 | 验收条件 |
+|---|---|
+| 旧包原样运行 | 更新测试服务、配置或密钥后端后，旧包冷启动、缓存启动和关键资源读取仍符合旧契约。BYOS 旧 token 使用原协议、授权策略快照及原 IKM，分别验证批准设备可取钥、已撤销设备仍被拒绝。新增资源授权或检测要求仅应用于显式启用的产物。 |
+| 旧包覆盖升级 | 从原始输入或源码构建新版本，保留应用身份和目标分发渠道所需的签名关系。在已有数据的旧包上覆盖安装，检查首次启动、二次启动、前后台切换、历史数据和关键业务。新缓存使用独立身份，缓存重建只处理可再生成的内容。 |
+| 新工具沿用既有配置 | 用旧配置重新加固原始输入，测试原有保护路径；启用新能力的产物额外验证资源格式、授权失败、检测误报和业务隔离。必须保护的资源遇到认证或授权失败时拒绝读取。 |
+| 故障恢复 | 演练服务或策略回滚，验证已发放的旧、新产物仍有可用的对应服务。客户端已分发时，用符合平台升级规则的修复版本验证恢复并保留业务数据。 |
+
+每次改动记录受影响的兼容项、已通过项和待验证项。已声明支持范围内的历史产物出现启动失败、旧授权行为变化或业务数据丢失时，阻止发布受影响的能力。设备或分发渠道缺席时保留待验证状态。设备选择和生命周期覆盖复用[兼容性矩阵](test-checklist.md#兼容性矩阵)。
+
+资源保护、BYOS 与运行时响应的现行契约和部署要求见[业务资源保护协议](../design/protected-resource-protocol.md)。
+
 ## 自动端到端加固回归
 
 修改加固、签名、Manifest、DEXB、壳资源或 ZIP 对齐链路后执行：
@@ -33,7 +48,7 @@ ANDROID_SDK_ROOT=/本机/Android/sdk \
 
 该脚本自建测试 APK 和证书，核验 46 个转换方法；min API 23 时总计 53 个方法，min API 26 时为 52 个。覆盖继承/接口分派、D8 桥接、私有方法反射、引用身份、整数边界、捕获顺序、重抛与 `finally`。每次启动以独立标记确认 525 项断言；执行未加固基线、加固首次启动、再次启动、覆盖安装及基线恢复。省略 `--serial` 仅构建并检查产物；指定设备时只安装测试包，不卸载应用或清除设备日志。默认保留合法空资源表，`--without-resource-table` 补测完全无资源表的 APK。结果写入 `target/pvm2-art-checks/result.json`，模拟器通过不能代替厂商真机验收。
 
-修改发布版 Native 日志、PVM2 格式或抗分析策略后，还需执行 [REA 分层回归](../design/rea-resilience.md)。发布产物使用 `--require-private-diagnostics` 检查四 ABI，完整保留“包内材料仍可恢复”的检查结果；不得将工具错误计为防护有效。`make test-pvm2-runtime` 同时验证开发/发布模式下的 Native 语义和诊断收敛，生产 `NDEBUG` 不关闭测试断言。
+修改发布版 Native 日志、PVM2 格式或抗分析策略后，还需执行 [静态恢复回归](../evidence/README.md#静态恢复回归)。发布产物使用 `--require-private-diagnostics` 检查四 ABI，完整保留“包内材料仍可恢复”的检查结果；不得将工具错误计为防护有效。`make test-pvm2-runtime` 同时验证开发/发布模式下的 Native 语义和诊断收敛，生产 `NDEBUG` 不关闭测试断言。
 
 修改路由注册或路由 assets 保护后，执行 `python3 tests/scripts/check-therouter-compat.py --serial 目标设备序列号`（脚本默认启用 `--protect-route-assets`，并断言产物只含 `.rtap`、不含明文 `.txt`）（同上 JDK/SDK/CLI 前置条件）。脚本模拟编译期注册和运行时索引协议，分别验证未加固、首次和缓存启动中的服务、路由、参数注入与 PVM2 调用，并确认未知注册模式被拒绝；不覆盖已有同名测试包，结束后卸载本次样本。省略设备仅检查产物。真实业务仍需补测页面跳转与框架初始化时序。
 
@@ -80,7 +95,7 @@ cargo test -p mocika-shield 中文证书真实 -- --ignored --nocapture
 
 按需为该命令设置 `PATH="指定JDK/bin:$PATH"` 选择 Java 8/17；再以进程级 `JAVA_TOOL_OPTIONS='-Dfile.encoding=GBK -Dsun.stdout.encoding=GBK -Dsun.stderr.encoding=GBK -Dstdout.encoding=GBK -Dstderr.encoding=GBK'` 重跑。覆盖 JKS/PKCS12、英文/中文/混合 Alias、中文含空格路径、创建、识别、导入、保存后重新打开数据库、签名与证书指纹一致性。非 UTF-8 模拟不能替代 Windows 原生验证。
 
-已有乱码 Alias 不自动修复或猜测，须使用原 keystore 重新识别/导入，不重建用户密钥。方案与执行证据见[中文 Alias 修复记录](../superpowers/plans/2026-09-16-keytool-chinese-alias.md)。
+已有乱码 Alias 不自动修复或猜测，须使用原 keystore 重新识别/导入，不重建用户密钥。编码约定与排查步骤见[中文证书 Alias 与 Java 编码](../ops/troubleshooting.md#中文证书-alias-与-java-编码)。
 
 - 导入已有 `jks` / `p12` 证书成功
 - 导入证书时错误密码会失败，并显示可理解的错误信息
@@ -244,151 +259,6 @@ cargo test -p mocika-shield 中文证书真实 -- --ignored --nocapture
 - 每日任务只更新 `stats` 分支中的 `data/history.json`，不生成公开页面或图表
 - Traffic 或匿名统计接口不可用时明确记录不可用，不写成零，其他指标仍可继续保存
 
-## 关键改动验证记录
-
-### 2026-11-04：真实业务 APK 覆盖安装与录音回归
-
-| 项 | 结果 |
-|----|------|
-| 样本 | 用户真实录音 App，minSdk 26、targetSdk 36，从 HONOR Android 15 真机拉取当前安装版本 |
-| 加固 | 当前 main 的 `shield protect` + 标准 `resources.zip`，`profile=balanced`；扫描到 TheRouter 注册项 5 个（索引 `com.therouter.inject.DebugOnlyKt`） |
-| 签名 | 使用该 App 原签名证书（SHA-256 前缀 `b3272c51...`）的同一 keystore 重新签名；输出 v2/v3 签名校验通过，证书与设备原包一致 |
-| 覆盖安装 | 同版本、同签名 `install -r` 成功；原有 16 条录音数据全部保留 |
-| 启动与业务 | 首页正常加载；麦克风授权后录制 30 秒并保存，列表变为 17 条；强停后二次启动正常；全程无 `AndroidRuntime` 崩溃 |
-| 恢复 | 重新安装拉取的原 APK 恢复原版本；从 App 内删除测试录音，数据回到 16 条 |
-| 结论边界 | 单个真实 App；登录、云同步和其他页面未逐项覆盖；TheRouter 首页/录音链路已实际启动，但不代表所有路由均已验证 |
-
-### 2026-11-03：1.10.0 图片兼容与 ARouter 覆盖安装回归
-
-| 项 | 结果 |
-|----|------|
-| 图片格式归一化 | `res/drawable*`、`res/mipmap*` 下 JPEG/WebP 内容伪装 `.png` 时按实际格式改名；GIF/BMP/未知/空文件、九宫格和同名目标明确失败；`res/raw` 不改动。资源格式 11 项单测通过 |
-| 图片重打包 E2E | 用 smoke APK 将 `res/6C.png` 替换为 WebP 字节后执行加固，日志出现“已修正 1 个非 PNG 内容伪装 .png 的资源文件”，重打包、对齐和完成阶段均通过；输出按原资源恢复策略保留原始条目 |
-| ARouter 覆盖安装 | `attachBaseContext()` 在任何 ContentProvider/宿主 Application 前写入路由缓存；版本名、版本号任一变化或缓存缺失（含空集合）时主动注册全部路由；`onCreate` 保留幂等兜底。JVM 单测覆盖失效判定与空缓存 |
-| ARouter 真机回归 | HONOR BRP-AN00 / Android 15 / arm64-v8a 与 API 34 / Android 14 / arm64-v8a 模拟器：自建 ARouter 1.5.2 样本，未加固 v1 同签名覆盖安装加固 v2，首次启动 `versionChanged=true preRegister=true`，Fragment 与 Activity 路由均成功；将 `ROUTER_MAP` 置空并保持版本匹配后再次启动，`cacheMissing=true preRegister=true`，Fragment 路由仍成功 |
-| 路由与真机 E2E | `check-therouter-compat.py --serial ...` 的 asm/index 注册、签名、PVM2 与未知模式拒绝通过；`run-protect-e2e.sh` 在 strict/PVM2 下完成双 DEX 基线、同签名覆盖安装首次启动、缓存启动和二次启动。macOS 下二进制 `grep` 需 `LC_ALL=C`，相关脚本已修正 |
-| BYOS JNI 回归 | 重建 BYOS/Play 资源后发现 `Ld.z` 被独立 R8 改名为 `a`，`RegisterNatives` 失败导致 `JNI_ERR`；钉住 `z` 并把 `z` 加入打包前 JNI 检查后，标准、BYOS、Play 三套资源在 HONOR Android 15 / arm64-v8a 均返回 `RUNTIME_JNI_OK` |
-| BYOS API 24 | 设备授权最低输入版本降至 `minSdkVersion 24`；BYOS 变体开启 core library desugaring 解决 `java.util.Base64` 的 API 26 依赖。Android 15 真机与 API 24 / Android 7.0 arm64 模拟器的设备合同测试均通过；标准、BYOS、Play 资源在 Android 15 通过 JNI 检查，标准与 BYOS 在 API 24 通过 |
-| 自动检查 | `cargo fmt --check`、Rust Clippy、`cargo test -p shield-core`、`cargo test -p shield-cli`、Stub Rust 32 项、Stub JVM 单测、维护脚本 45 项和 `make build-stub` 通过 |
-| 结论边界 | 图片 E2E 使用合成 WebP 样本，未拿到 Issue #64 用户真实 APK；ARouter 已在 Android 14 模拟器与 Android 15 真机上用自建样本通过，真实业务 APK 尚未覆盖。两项仍标为“已修复待验证” |
-
-### 2026-09-24：LLVM Native VMP 与延迟 Play Delivery 本地闭环
-
-| 项 | 结果 |
-|----|------|
-| LLVM Native VMP | LLVM 21 Pass 将显式标注的纯整数函数转换为 `.mocika.vmp` 字节码和解释器入口；循环/PHI/分支等价性自测通过，不支持的指针签名在编译期失败关闭 |
-| Android NDK | 使用 NDK 29 的 bitcode → `opt` → object 启动器构建 arm64-v8a、armeabi-v7a、x86、x86_64；不修改或重签 Google NDK Clang，四 ABI dynamic-feature 构建通过 |
-| 多模块 AAB | 3 个 dynamic-feature（install-time、条件、on-demand）与 3 个 Asset Pack（install-time、fast-follow、on-demand）完成 PVM2/PAS2/PSO2 写回，功能模块独立 assets/lib 明文消失，bundletool 1.18.3 `validate` 与 APKS 生成通过 |
-| 分层 Native 保护 | dynamic-feature `.so` 在业务编译期包含真实 `.mocika.vmp` 段，AAB strict 后哈希变化且 VMP 段仍保留，证明 Native VMP 与 PSO2 可叠加 |
-| 结论边界 | 本轮没有 Play 内测轨道和延迟模块真机下载/刷新/卸载证据；Native VMP 尚不支持通用指针/内存、浮点、调用、异常、原子/同步语义，不能标为完整第四代 |
-
-### 2026-09-24：函数区域 Native 保护与多模块 AAB 回归
-
-| 项 | 结果 |
-|----|------|
-| Native 函数区域 | strict APK 对业务 ELF 的安全函数符号区域生成 `PSO2` 表，Runtime 按区域解密加载；Android 15/HONOR 与 Android 16/Pixel 端到端通过。该能力不是 LLVM Native VMP |
-| 多模块 AAB | install-time dynamic-feature DEX 与 base 共用 PVM2 构建密钥；可融合 install-time Asset Pack 全量写回 PAS2 密文，bundletool 校验和 APKS 生成通过 |
-| Split 真机 | 两台设备均安装 base、ABI config、install-time Asset Pack 共 3 个 Split；动态功能探针和 Asset Pack 解密读取探针通过 |
-| 结论边界 | fast-follow/on-demand、条件模块、功能模块内 assets/lib、Google Play 内测以及 Android 5～14/16 KB 页设备仍需独立证据 |
-
-### 2026-09-24：PVM2 v6 strict 单壳回归
-
-| 项 | 结果 |
-|----|------|
-| 自动链路 | Xop Packer 单测通过；Shellsmith Rust 工作区测试通过；四 ABI Runtime 重建成功并通过 16 KB ELF `LOAD` 对齐审计 |
-| strict 覆盖报告 | 项目双 DEX夹具选中 62、尝试 62、成功虚拟化 62、跳过 0，覆盖率 100%；连续构建分别使用不同 ISA/Opcode/寄存器/Handler 变形 |
-| 默认可用性 | 没有足够安全资源可重排或没有文件型 res 路径时明确报告兼容性 no-op，不再错误阻断 strict 加固 |
-| Android 15 真机 | HONOR BRP-AN00 / API 35 / arm64-v8a / 4 KB：未加固基线、同签名覆盖安装、加固首次启动、缓存命中二次启动全部通过 |
-| 结论边界 | 本轮没有执行 AAB split、dynamic-feature、16 KB 真机、Android 5～14/16 或其他厂商设备；这些格子仍需各自证据 |
-
-### 2026-07-31：单 APK 预检与诊断回归校准
-
-| 项 | 结果 |
-|----|------|
-| 自动检查 | `cargo clippy -p mocika-shield --all-targets -- -D warnings`、GUI 后端 42 项测试、前端 lint 与生产构建通过；二进制 Manifest 解析覆盖 SDK、split、`extractNativeLibs` 与 HTTP 兼容信号 |
-| Android 15 真机 | OnePlus 5 / LineageOS / API 35 / `arm64-v8a`：项目双 DEX 测试夹具完成未加固基线、同签名覆盖安装加固包首次启动和缓存命中二次启动；`Application`、`Activity`、Provider、远程 Service 与第二 DEX 标记均正常 |
-| Android 13 工控设备 | ClassIn Home / API 33 / `arm64-v8a`：同一双 DEX 测试夹具完成未加固基线、同签名覆盖安装加固包首次启动和缓存命中二次启动，端到端脚本通过 |
-| 真实样本静态检查 | ClassIn 原包为已签名、未加固、`arm64-v8a` + `armeabi-v7a`；对应加固样本被正确识别为已加固。另一个真实原包/加固包对均为已签名且证书 SHA-256 一致 |
-| 结论边界 | 本轮真实样本只做只读结构与签名检查，不把它记作真实业务 APK 的安装启动回归；GUI 预检展示和诊断摘要的人工交互仍应使用更新后的桌面应用单独确认 |
-
-**阶段判断**：单 APK 的核心预检、结构化诊断和基础真机链路没有发现回归。后续以真实样本的 GUI 人工确认、16 KB 及 Android 4.4 历史矩阵复核为准，不恢复批量加固范围。
-
-### 2026-07-31：Stub DEX 指标基线校准
-
-**阶段判断**：使用当前标准资源重新生成的基线为 29,376 字节、19 个类、287 个方法、51 个字段和 475 个字符串。旧阈值仍对应功能收敛前的 17 KB 产物，已改为仅保留约 10%～18% 增量空间的上限；完整 CI 继续对意外膨胀失败关闭。
-
-### 2026-07-29：1.3.0 RC 发布前审计
-
-| 项 | 结果 |
-|----|------|
-| Beta 后变更 | `v1.3.0-beta.1` 之后只有资源 ZIP 排除 macOS 元数据、发布说明结构和 AAB 实验结论文档变更；没有修改 DEXB v5、运行时协议、GUI 业务流程或证书数据库 |
-| 开放问题 | 仅 Issue #2 保持开放；现有 API 23、API 35 16 KB 与 API 36 设备矩阵均已通过，当前没有新增可复现证据表明 Beta 存在阻塞回归，不主动重复打扰反馈用户 |
-| 三平台发布 | Beta 与 RC Release workflow 的 Linux、macOS Universal、Windows 和发布汇总任务全部成功；RC Release 包含四个 GUI 安装包和三个 SHA-256 校验文件 |
-| 发布说明 | 固定保留“下载 / Downloads”“使用须知 / Notes”“本次变更 / What's Changed”；自动变更列表改为以上一公开正式版本为比较基线，RC 将累计覆盖整个 Alpha、Beta 与 RC 周期 |
-| 版本与文档 | 核心、CLI、标准/API 19 Stub、GUI 后端、Tauri 配置和前端包版本已同步为 `1.3.0`；路线图已冻结并完成 `1.3.0` 能力范围，AAB 正式支持独立安排在 `1.5.0` |
-| 官方产物抽查 | 官方 Beta macOS Universal DMG SHA-256 为 `f063946c4939056cd623a40db3a0d43e826e0cc9ef5a5ec9bf66d7a685cb1604`；应用内包含标准/API 19 双资源与所需 JAR，未发现 `.DS_Store`、测试 APK、测试证书、`shield.db` 或 `config.toml` |
-| Java 8 正式版回归 | 使用官方 Beta macOS `.app`，在 Amazon Corretto `1.8.0_452` 环境完成证书识别、APK 加固和 V2/V3 签名；原 APK 与加固 APK 证书 SHA-256 均为 `5876BFB8FAEB6A9485AE07980E4300D74AB406B2A6A3BB41D0D49CFBFE8D43F5` |
-| Java 8 覆盖安装 | OnePlus 5 / LineageOS / API 35：原 ARouter APK 冷启动和路由扫描正常；同签名覆盖安装加固 APK 成功，首次冷启动 422 毫秒、缓存冷启动 244 毫秒，未出现 Java、签名、Native 加载或运行时崩溃异常 |
-
-**正式版判断**：`v1.3.0-rc.1` 三平台构建、产物上传和累计发布说明均已通过，当前没有阻塞 `1.3.0` 的已知缺陷。正式版继承 Beta 完整功能回归和 RC 发布产物门禁，不重复执行未被触及的真机矩阵。
-
-### 2026-07-29：1.3.0 Beta 功能冻结回归
-
-| 项 | 结果 |
-|----|------|
-| 自动检查 | Rust 格式、核心 Clippy、核心 95 项、Native 15 项、Stub JVM 22 项、维护脚本 19 项测试全部通过；前端生产构建通过 |
-| 双资源与静态治理 | 标准/API 19 双资源构建通过；API 19 ELF 审计通过；Stub DEX 指标守门通过 |
-| 端到端加固 | 显式 `extractNativeLibs=false` 的双 DEX 样本完成编译、签名、加固、重签、签名校验、Native 库不压缩与 16 KB ZIP 对齐验证 |
-| 普通环境严格策略 | OnePlus 5 / LineageOS / API 35 / arm64-v8a，普通 ADB 下未加固基线、严格策略首次解密、同签名覆盖安装和缓存命中二次启动均通过 |
-| ADB Root 双向策略 | 同一设备开启 ADB Root 后，严格策略返回 `S01` 并拒绝启动；兼容策略完成首次解密和缓存命中启动 |
-| 缓存恢复 | Root 下篡改 `c1.dex` 首字节后，下一次冷启动识别异常、重建缓存并恢复原 SHA-256；真实 Application、Activity 与第二 DEX 类全部加载成功，缓存文件恢复只读 |
-| 私有目录边界 | 切回普通 ADB 后读取 `/data/user/0/dev.mocika.shield.smoke/app_app_dex` 被拒绝，符合不可调试正式包沙箱边界 |
-| 启动耗时 | 缓存命中路径连续三次冷启动 `TotalTime` 为 185、177、184 毫秒；本轮用于建立当前设备基线，不作为跨设备性能承诺 |
-| 历史矩阵 | Android 4.4、6.0、9、16 KB 与真实用户样本沿用 1.2.7 收尾审计中的有效证据；本轮没有对应模拟器在线，不记为重新执行 |
-
-**Beta 判断**：缓存与 Root 策略新增风险面已经完成自动化和真机覆盖，功能与资源协议可以冻结。API 29 以上内存 DEX 实验保持关闭，不进入 Beta 运行路径。
-
-### 2026-07-29：1.2.7 发布前收尾审计
-
-| 项 | 结果 |
-|----|------|
-| 候选版本 | `v1.2.7-rc.5`；版本号在核心、CLI、GUI、标准 Stub 和 API 19 兼容 Stub 中保持一致 |
-| 发布构建 | Linux、macOS Universal、Windows 三平台 Release 任务全部成功；Release 包含四个 GUI 安装包和三个 SHA-256 校验文件 |
-| 官方安装包抽查 | 从 GitHub Release 下载 RC.5 macOS Universal DMG，只读挂载后确认应用内同时包含 `resources.zip` 与 `resources-api19.zip`；标准包含四 ABI，API19 包仅含 `armeabi-v7a`，均未夹带 `.DS_Store` |
-| 标准资源 | `resources.zip` 存在，包含四种 ABI，元数据最低 API 为 21；标准模式正式支持 Android 5.0 及以上 |
-| 工控兼容资源 | `resources-api19.zip` 存在，仅包含 `armeabi-v7a`，元数据最低 API 为 19；该 ABI 使用 r25c、Rust 1.77.2 和 API 19 构建，ELF 与动态符号审计通过 |
-| Android 4.4～6.0 | 同一个兼容加固 APK 已在 API 19、21、23 模拟器完成首次安装、清除数据、覆盖安装、双 DEX 与真实 Application 回归；Android 6.0 工控真机完成详细回归，Issue #15 用户确认 Android 4.4.2 `armeabi-v7a`/NEON 工控板正常运行，但未逐项覆盖全部业务测试 |
-| Android 9 | Issue #17 用户样本修复后已由用户在 Android 9 真机确认，未再出现共享库编译桩 `RuntimeException: Stub!` |
-| ARouter | 用户多模块样本已在 Android 16 真机通过首次安装、缓存命中、清除数据、跨模块路由和参数注入回归 |
-| Native 打包与 16 KB | `extractNativeLibs=false` 的有/无原始 Native 库样本已完成结构测试；API 23、API 35 16 KB 与 API 36 设备回归通过 |
-| 每次启动安全检查 | 冷启动首次解密和缓存命中再次启动均通过，缓存路径不会绕过环境检查 |
-| 未决事项 | Issue #2 等待用户提供原始/加固 APK 或具体不兼容库证据；Android 4.4 其他 CPU、厂商系统和特殊硬件场景按新增反馈单独验证 |
-
-**正式版判断**：Android 4.4.2 工控真机已确认核心运行正常，`1.2.7` 的低版本兼容阻塞解除。发布说明必须限定已验证硬件为 `armeabi-v7a`/NEON，不能把未覆盖的其他 CPU、厂商系统和硬件业务描述为已经验证。
-
-### 2026-07-27：Android 5.0～6.0 DEX 注入兼容原型
-
-| 项 | 结果 |
-|----|------|
-| 自动验证 | API 21～22/23 方法路由与 Element 前插单元测试通过；混淆壳构建和端到端加固回归通过 |
-| Android 5.0 | 官方 ARM64 AVD `mocika_api21`，Android 5.0.2（API 21）；单 DEX、双 DEX、首次安装、清除数据后启动和覆盖安装均成功；历史构建曾通过路径日志确认 Element 工厂分支，当前以真实 Application 与多 DEX 加载结果验收 |
-| Android 6.0 | 官方 ARM64 AVD `mocika_api23`，Android 6.0（API 23）；单 DEX、双 DEX、首次安装、清除数据后启动和覆盖安装均成功；历史构建曾通过路径日志确认 Element 工厂分支，当前以真实 Application 与多 DEX 加载结果验收 |
-| 高版本回归 | 一加 ONEPLUS A5000，Android 16（API 36），arm64-v8a；测试 APK 安装和冷启动成功 |
-| 运行时路径 | 真实 Application 与多 DEX 类加载成功，进程持续存活，无 DEX 注入异常；历史构建曾通过日志确认 API 36 命中 `addDexPath` |
-| 后续结果 | Android 6.0 工控真机已完成首次安装、清除数据、覆盖安装、多 DEX、Native 库和主要业务验证；标准模式最低支持范围已调整为 API 21 |
-
-### 2026-07-20：严格 V2-only APK 签名提取
-
-| 项 | 结果 |
-|----|------|
-| 测试环境 | macOS 桌面应用；华为 DBY-W09 真机，Android 12，arm64-v8a |
-| 输入 APK | `app-release_v2-only-test.apk`，无有效 V1 签名，仅启用 V2 签名 |
-| 加固与签名 | 桌面应用完成加固和自动签名，输出签名验证为 V2/V3，签名证书 SHA-256 与输入一致 |
-| 安装启动 | ADB 安装成功；`MainActivity` 冷启动成功，`ComposeMainActivity` 热启动成功 |
-| 运行时加载 | 三个原始 DEX 均完成解密和加载，两个页面中的独立模块组件正常绘制 |
-| 异常检查 | 进程持续存活；无签名校验失败、解密失败、类加载失败或崩溃日志 |
-| 加固状态预检 | `check-apk` 能识别载荷超过 4 KB 的 MSHD 追加块，`already_protected` 返回 `true` |
-
 ## iOS 加固发布前 P2 真机回归
 
 在 macOS + Xcode 的 Release Archive 和实际签名 IPA 上，至少记录以下项目；没有设备证据时不得把 iOS 保护标记为已完成：
@@ -411,3 +281,135 @@ cargo test -p mocika-shield 中文证书真实 -- --ignored --nocapture
 - 测试 APK 类型和签名方案
 - 是否完成签名、加固、自动签名、安装启动
 - 发现的问题和处理结论
+
+## 兼容性矩阵
+
+| 类别 | 最低覆盖 |
+|---|---|
+| API | 19、21、23、24、28、29、31、34、35、36 |
+| 系统 | Android 4.4、5、6、9、10、12、14、15、16 |
+| ABI | armeabi-v7a、arm64-v8a、x86、x86_64 |
+| 页面大小 | 4 KB、16 KB |
+| Native 打包 | `extractNativeLibs=true`、`extractNativeLibs=false` |
+
+矩阵脚本只记录真实在线设备，不把历史文档或主机编译成功算成设备通过：
+
+```bash
+# 只盘点在线设备；报告不会写入 adb serial
+ANDROID_HOME=/path/to/android-sdk \
+  MATRIX_MODE=inventory \
+  bash tests/scripts/run-device-matrix.sh
+
+# 对每台在线设备运行项目 APK 端到端夹具；要求缺一格即失败
+ANDROID_HOME=/path/to/android-sdk \
+  MATRIX_MODE=e2e \
+  MATRIX_PVM2_STRICT_TEST=1 \
+  MATRIX_REQUIRED_APIS=21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36 \
+  MATRIX_REQUIRED_ABIS=armeabi-v7a,arm64-v8a,x86,x86_64 \
+  MATRIX_REQUIRED_VENDORS=honor,huawei,xiaomi,oppo,vivo,samsung \
+  bash tests/scripts/run-device-matrix.sh
+
+# 验证 bundletool 生成的 APKS split 安装；可选 MATRIX_COMPONENT 做启动检查
+MATRIX_MODE=apks MATRIX_ARTIFACT=/path/to/protected.apks \
+  MATRIX_BUNDLETOOL=/path/to/bundletool.jar \
+  MATRIX_PACKAGE=com.example.app \
+  bash tests/scripts/run-device-matrix.sh
+```
+
+`MATRIX_REQUIRED_*` 是发布门禁，不是声明生成器：缺少设备会返回失败。AAB 的条件/on-demand/fast-follow、功能模块 assets/lib 已有本地 AAB/APKS 结构证据，但尚未完成 Play 与真机生命周期格子；只有 install-time 子集具备现有双机运行证据。
+
+### 应用类型
+
+- 单 DEX、多 DEX。
+- Java、Kotlin、协程、Lambda。
+- AndroidX Startup、ContentProvider、Remote Service、多进程。
+- ARouter、DataBinding、ViewBinding、反射和序列化。
+- uni-app/DCloud。
+- DJI MSDK。
+- Huawei 目标 ROM。
+- 大型第三方 Native SDK。
+- 无 Native 库的纯 Java/Kotlin APK。
+- AAB base module 和 dynamic-feature module。
+
+### 生命周期
+
+- 首次安装和首次启动。
+- 二次启动和 warm start。
+- 清缓存、清数据和缓存损坏恢复。
+- 同签名升级、重签名失败、降级和回滚。
+- 进程被杀、后台恢复和多进程启动。
+- Debug、Root、模拟器和普通生产环境。
+
+### 保护级别
+
+每个样例至少验证 `Compat` 和 `Balanced`，Strict 只在目标设备明确支持时验证：
+
+- 业务功能一致。
+- 启动成功。
+- 无新增 P0/P1 崩溃。
+- 首次启动时间和 PSS 增量在发布阈值内。
+- 失败时按策略降级，不产生半加载状态。
+
+### iOS 工程与设备
+
+| 类别 | 支持或门禁 |
+|---|---|
+| 输入 | 拥有源码与签名权限的 `.xcodeproj`、`.xcworkspace` |
+| 最低系统 | iOS 13；最终下限以应用依赖及锁定包共同要求为准 |
+| 工程类型 | SwiftUI/Swift UIKit `@main`；具有 `didFinishLaunchingWithOptions` 回调的标准 Objective-C UIKit 工程可接入 RASP；Swift Confidential 不处理 OC 字符串 |
+| 构建主机 | macOS + 完整 Xcode；Windows/Linux 只做静态检查和配置编辑 |
+| 架构 | 导出产物主可执行文件必须包含 arm64 |
+| 签名 | Bundle ID、Team ID、Entitlements、Provisioning、codesign 严格检查 |
+| 扩展 | Widget、Extension、App Clip 逐 target 配置和签名；当前自动接线仅处理主应用 target |
+
+iOS 发布候选至少覆盖：SwiftUI/UIKit 各一套最小应用、development 与 App Store Connect 导出、真机冷启动/后台恢复、Debug 与 Release 响应差异、截图录屏、调试器、签名异常、越狱/Hook 受控样本、dSYM 上传，以及 App Attest 服务端正常/重放/断网路径。
+
+## 发布门禁
+
+### 桌面产物
+
+- Linux `AppImage`。
+- Linux `.deb`。
+- macOS Universal `.dmg`。
+- Windows x64 `setup.exe`。
+- 每个平台独立 SHA-256 文件。
+- 版本号、架构、文件名和 Release 清单一致。
+
+### Android 产物
+
+- 输入 APK 已签名。
+- 输出 APK 重新签名后可安装。
+- 原签名绑定检查生效。
+- `extractNativeLibs` 原值被保留。
+- 16 KB ZIP/ELF 检查通过。
+- 多 DEX、API19、API29、API31+、API36 样例通过。
+- 加固前后主要业务流程一致。
+- 缓存损坏、签名变化和协议错误能够明确失败或恢复。
+- 首版只接受单一 Shellsmith Stub；检测到 Xop `assets/protector/*` 或 Shellsmith `MSHD`
+  载荷时拒绝重复加固，避免两套壳嵌套。
+
+### 安全和 AI 成本评测
+
+- DEXB v6 头部不直接保存 IKM。
+- `ai-resistance=off|balanced|high` 的新产物统一写入单层压缩标志，不通过重复压缩区分保护级别；运行时仍须通过旧 v6 的 1/2/3 层读取回归，`flags=0` 保持单层兼容。压缩调整不得跳过载荷认证。
+- 新包默认不使用旧 DEXB v5。
+- 关键字符串不集中以明文出现在 DEX 中。
+- PVM2/Hollow 的跳过和回退原因可诊断。
+- 静态分析恢复关键业务语义的时间和准确率相较未加固基线提高。
+- 运行时可直接获得的完整业务代码比例有记录。
+- AAB 预检必须逐模块列出 base/dynamic-feature/Asset Pack 的 Manifest、DEX 与交付类型；
+  `protect-aab` 必须通过模块变换、重建、upload key 签名和最终 bundletool `validate`。
+  install-time dynamic-feature 与 Asset Pack 还需真实 split 探针；条件/on-demand/
+  fast-follow 还需 Play 下载、刷新、卸载和升级探针，本地结构证据不得代替 Play 分发验证。
+- `FusionPlan` 的 Xop 能力状态必须明确标记为 `xop-contract-only`、
+  `xop-pvm2-embedded` 或 `xop-adapter-ready`。`xop-pvm2-embedded` 只代表 PVM2
+  解释器共用 Shellsmith Stub/JNI/DEXB 生命周期，不代表 Hollow/Native SO/RASP
+  融合已完成。
+
+### 发布判定
+
+- P0 为零。
+- P1 已修复、验证或具有书面降级方案。
+- 声明矩阵全绿。
+- Release 包安装和启动烟测全绿。
+- 文档、版本、变更记录和安全说明同步更新。

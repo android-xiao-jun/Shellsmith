@@ -99,6 +99,16 @@ pub unsafe extern "C" fn JNI_OnLoad(
             fn_ptr: f6 as *mut c_void,
         },
         NativeMethod {
+            name: "aa".into(),
+            sig: "(Landroid/content/Context;[BLjava/lang/String;)I".into(),
+            fn_ptr: extract_dex_directory as *mut c_void,
+        },
+        NativeMethod {
+            name: "ab".into(),
+            sig: "(Ljava/lang/String;[B)[B".into(),
+            fn_ptr: cache_manifest_tag as *mut c_void,
+        },
+        NativeMethod {
             name: env!("STUB_METHOD_XOP_INTERPRET").into(),
             sig: "(II[Ljava/lang/Object;)Ljava/lang/Object;".into(),
             fn_ptr: f5 as *mut c_void,
@@ -131,6 +141,9 @@ pub unsafe extern "C" fn JNI_OnLoad(
 }
 
 extern "C" fn f8(mut env: JNIEnv, _class: JClass, blob: JByteArray) -> jobjectArray {
+    if !protected_access_allowed(&mut env) {
+        return std::ptr::null_mut();
+    }
     let result = (|| -> Result<jobjectArray, String> {
         let bytes = env
             .convert_byte_array(&blob)
@@ -161,6 +174,9 @@ extern "C" fn f8(mut env: JNIEnv, _class: JClass, blob: JByteArray) -> jobjectAr
 }
 
 extern "C" fn f9(mut env: JNIEnv, _class: JClass, name: JString, encrypted: JByteArray) -> jobject {
+    if !protected_access_allowed(&mut env) {
+        return std::ptr::null_mut();
+    }
     let result = (|| -> Result<jobject, String> {
         let name: String = env
             .get_string(&name)
@@ -169,7 +185,7 @@ extern "C" fn f9(mut env: JNIEnv, _class: JClass, name: JString, encrypted: JByt
         let bytes = env
             .convert_byte_array(&encrypted)
             .map_err(|error| format!("N49: {error}"))?;
-        let plain = native_so::decrypt_so(&name, &bytes)?;
+        let plain = zeroize::Zeroizing::new(native_so::decrypt_so(&name, &bytes)?);
         env.byte_array_from_slice(&plain)
             .map(|array| array.into_raw() as jobject)
             .map_err(|error| format!("N50: {error}"))
@@ -190,19 +206,22 @@ extern "C" fn f5(
     method_index: jint,
     args: jobjectArray,
 ) -> jobject {
-    if !xop_pvm2::method_allowed() {
-        let _ = env.throw_new("java/lang/SecurityException", "S01");
+    if !protected_access_allowed(&mut env) {
         return std::ptr::null_mut();
     }
     unsafe { xop_pvm2::interpret(env.get_raw(), dex_index, method_index, args) }
 }
 
 extern "C" fn f10(mut env: JNIEnv, _class: JClass, blob: JByteArray, kind: jint) -> jobject {
+    if !protected_access_allowed(&mut env) {
+        return std::ptr::null_mut();
+    }
     let result = env
         .convert_byte_array(&blob)
         .map_err(|error| format!("read route asset failed: {error}"))
         .and_then(|bytes| route_assets::decrypt(&bytes, kind as u8))
         .and_then(|plain| {
+            let plain = zeroize::Zeroizing::new(plain);
             env.byte_array_from_slice(&plain)
                 .map(|array| array.into_raw() as jobject)
                 .map_err(|error| format!("create route asset plaintext failed: {error}"))
@@ -217,11 +236,15 @@ extern "C" fn f10(mut env: JNIEnv, _class: JClass, blob: JByteArray, kind: jint)
 }
 
 extern "C" fn f7(mut env: JNIEnv, _class: JClass, chunk: JByteArray) -> jobject {
+    if !protected_access_allowed(&mut env) {
+        return std::ptr::null_mut();
+    }
     let result = env
         .convert_byte_array(&chunk)
         .map_err(|error| format!("read PAS2 chunk failed: {error}"))
         .and_then(|bytes| assets_pas2::decrypt(&bytes))
         .and_then(|plain| {
+            let plain = zeroize::Zeroizing::new(plain);
             env.byte_array_from_slice(&plain)
                 .map(|array| array.into_raw() as jobject)
                 .map_err(|error| format!("create PAS2 plaintext failed: {error}"))
@@ -230,6 +253,36 @@ extern "C" fn f7(mut env: JNIEnv, _class: JClass, chunk: JByteArray) -> jobject 
         Ok(array) => array,
         Err(error) => {
             throw_loader_error(&mut env, "java/io/IOException", "A10", error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+// 复用加载器的 JNI 注册边界，不向 Java 暴露认证密钥。
+extern "C" fn cache_manifest_tag(
+    mut env: JNIEnv,
+    _class: JClass,
+    root: JString,
+    manifest: JByteArray,
+) -> jobject {
+    if !protected_access_allowed(&mut env) {
+        return std::ptr::null_mut();
+    }
+    let result = (|| -> Result<_, String> {
+        if env.get_array_length(&manifest).map_err(|_| "N94")? > 1024 * 1024 {
+            return Err("N94".into());
+        }
+        let root: String = env.get_string(&root).map_err(|_| "N94")?.into();
+        let bytes = env.convert_byte_array(&manifest).map_err(|_| "N94")?;
+        let tag = native_so::cache_tag(&root, &bytes)?;
+        env.byte_array_from_slice(&tag)
+            .map(|array| array.into_raw() as jobject)
+            .map_err(|_| "N94".into())
+    })();
+    match result {
+        Ok(array) => array,
+        Err(error) => {
+            throw_loader_error(&mut env, "java/lang/SecurityException", "N94", error);
             std::ptr::null_mut()
         }
     }
@@ -249,14 +302,14 @@ extern "C" fn f3(_env: JNIEnv, _class: JClass) -> jint {
 }
 
 fn environment_signals() -> jint {
-    let mut signals = 0;
-    if anti_debug::check() {
+    let mut signals = anti_debug::evidence_signals() | root_environment::evidence_signals();
+    if signals & (0b111 << 8) != 0 {
         signals |= 1;
     }
-    if root_environment::check() {
+    if signals & (0b1111 << 15) != 0 {
         signals |= 2;
     }
-    if anti_debug::check_suspect() {
+    if signals & (0b1111 << 11) != 0 {
         signals |= 4;
     }
     signals
@@ -352,20 +405,30 @@ fn f1_impl(
     let path_count = env
         .get_array_length(&dex_paths_jarr)
         .map_err(|e| format!("GetArrayLength dexPaths: {}", e))?;
-    for i in 0..path_count {
-        let path_obj = env
-            .get_object_array_element(&dex_paths_jarr, i)
-            .map_err(|e| format!("GetObjectArrayElement dexPaths[{}]: {}", i, e))?;
+    if path_count > 0 {
+        let separator = env
+            .get_static_field("java/io/File", "pathSeparator", "Ljava/lang/String;")
+            .and_then(|value| value.l())
+            .map_err(|e| format!("GetStaticField pathSeparator: {e}"))?;
+        let paths = env
+            .call_static_method(
+                "android/text/TextUtils",
+                "join",
+                "(Ljava/lang/CharSequence;[Ljava/lang/Object;)Ljava/lang/String;",
+                &[JValue::Object(&separator), JValue::Object(&dex_paths_jarr)],
+            )
+            .and_then(|value| value.l())
+            .map_err(|e| format!("Join dexPaths: {e}"))?;
         env.call_method(
             &path_list,
             "addDexPath",
             "(Ljava/lang/String;Ljava/io/File;)V",
-            &[JValue::Object(&path_obj), JValue::Object(&opt_dir_obj)],
+            &[JValue::Object(&paths), JValue::Object(&opt_dir_obj)],
         )
-        .map_err(|e| format!("CallMethod addDexPath[{}]: {}", i, e))?;
+        .map_err(|e| format!("CallMethod addDexPath: {e}"))?;
         if env.exception_check().unwrap_or(false) {
             env.exception_clear().ok();
-            return Err(format!("addDexPath[{}] 抛出 Java 异常", i));
+            return Err("addDexPath 抛出 Java 异常".into());
         }
     }
 
@@ -410,9 +473,88 @@ fn f1_impl(
 
         env.set_field_unchecked(&path_list, dex_elements_field, JValue::Object(&reordered))
             .map_err(|e| format!("SetObjectField dexElements: {}", e))?;
+
+        if let Err(error) = cache_dex_verification(env, &class_loader, &path_list) {
+            // 可选缓存失败不影响原 DEX 校验；清理本次调用的异常，避免污染后续业务。
+            env.exception_clear().ok();
+            android_log_warn(env, &loader_error_message("L19", error));
+        }
     }
 
     Ok(())
+}
+
+fn cache_dex_verification(
+    env: &mut JNIEnv,
+    loader: &JObject,
+    path_list: &JObject,
+) -> Result<(), String> {
+    let sdk = env
+        .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")
+        .and_then(|value| value.i())
+        .map_err(|error| error.to_string())?;
+    if sdk < 29 {
+        return Ok(());
+    }
+    let loader_class = env
+        .get_object_class(loader)
+        .map_err(|error| error.to_string())?;
+    let name = env
+        .call_method(loader_class, "getName", "()Ljava/lang/String;", &[])
+        .and_then(|value| value.l())
+        .map_err(|error| error.to_string())?;
+    let name: String = env
+        .get_string(&JString::from(name))
+        .map_err(|error| error.to_string())?
+        .into();
+    // 不提前调用第三方加载器可能重写的上报方法。
+    if !matches!(
+        name.as_str(),
+        "dalvik.system.PathClassLoader"
+            | "dalvik.system.DexClassLoader"
+            | "dalvik.system.BaseDexClassLoader"
+    ) {
+        return Ok(());
+    }
+    let vm = env.get_java_vm().map_err(|error| error.to_string())?;
+    let loader = env
+        .new_global_ref(loader)
+        .map_err(|error| error.to_string())?;
+    let path_list = env
+        .new_global_ref(path_list)
+        .map_err(|error| error.to_string())?;
+    // ponytail: ART 私有入口仅作可选加速；系统不支持则保留原路径，未来有公开接口再替换。
+    // JNI 工作线程只调用系统校验/上报，不设置全局隐藏 API 豁免或关闭字节码校验。
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("shellsmith-dex-cache".to_string())
+            .spawn_scoped(scope, || {
+                let mut attached = vm
+                    .attach_current_thread()
+                    .map_err(|error| error.to_string())?;
+                let verification = attached.call_method(
+                    path_list.as_obj(),
+                    "maybeRunBackgroundVerification",
+                    "(Ljava/lang/ClassLoader;)V",
+                    &[JValue::Object(loader.as_obj())],
+                );
+                if verification.is_err() {
+                    attached.exception_clear().ok();
+                }
+                let report =
+                    attached.call_method(loader.as_obj(), "reportClassLoaderChain", "()V", &[]);
+                if report.is_err() {
+                    attached.exception_clear().ok();
+                }
+                verification
+                    .and(report)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            })
+            .map_err(|error| error.to_string())?
+            .join()
+            .map_err(|_| "ART 缓存工作线程异常".to_string())?
+    })
 }
 
 /// 通过 JNI 获取当前 APK 证书的 SHA-256 指纹（大写 hex，64 字符）。
@@ -486,12 +628,7 @@ extern "C" fn f2(
     ctx: JObject,
     dex_data: JByteArray,
 ) -> jobjectArray {
-    // 反调试检测：先于所有解密动作，检测到调试器或 Frida 注入则立即拒绝。
-    if anti_debug::check() {
-        throw_loader_error(&mut env, "java/lang/RuntimeException", "S01", "dbg");
-        return std::ptr::null_mut();
-    }
-    let decoded = match decrypt_dex_files(&mut env, &ctx, &dex_data) {
+    let mut decoded = match decrypt_dex_files(&mut env, &ctx, &dex_data) {
         Ok(files) => files,
         Err(e) => {
             throw_loader_error(&mut env, "java/lang/RuntimeException", "L10", e);
@@ -527,8 +664,10 @@ extern "C" fn f2(
         }
     };
 
-    for (i, dex_data) in decoded.dex_files.iter().enumerate() {
-        let byte_array = match env.byte_array_from_slice(dex_data) {
+    for (i, raw) in decoded.dex_files.iter_mut().enumerate() {
+        // 已移交的副本逐个清理；失败时未移交部分仍由 decoded 负责清理。
+        let dex_data = zeroize::Zeroizing::new(std::mem::take(raw));
+        let byte_array = match env.byte_array_from_slice(&dex_data) {
             Ok(arr) => arr,
             Err(e) => {
                 throw_loader_error(&mut env, "java/lang/RuntimeException", "L12", e);
@@ -547,11 +686,17 @@ extern "C" fn f2(
 /// 缓存命中也须重建进程级 PVM2 状态；BYOS 无 PVM2 时同样重新取钥并认证载荷。
 extern "C" fn f6(mut env: JNIEnv, _class: JClass, ctx: JObject, dex_data: JByteArray) -> jboolean {
     let result = (|| -> Result<(), String> {
-        let dex_bytes = env
-            .convert_byte_array(&dex_data)
-            .map_err(|e| format!("读取 dex_data 失败: {e}"))?;
+        if !protected_access_allowed(&mut env) {
+            return Err("S01".into());
+        }
+        let mut dex_bytes = zeroize::Zeroizing::new(
+            env.convert_byte_array(&dex_data)
+                .map_err(|e| format!("读取 dex_data 失败: {e}"))?,
+        );
         let payload = bin_loader::extract_from_dex_tail(&dex_bytes)
             .map_err(|e| format!("提取 MSHD payload 失败: {e}"))?;
+        let offset = dex_bytes.len() - payload.len();
+        let payload = &mut dex_bytes[offset..];
         let actual_signature =
             jni_get_actual_signature(&mut env, &ctx).map_err(|e| format!("e3: {e}"))?;
         let (expected_signature, xop, assets_key, native_so_key, route_assets_key) =
@@ -568,13 +713,11 @@ extern "C" fn f6(mut env: JNIEnv, _class: JClass, ctx: JObject, dex_data: JByteA
         if xop.is_none() && payload.get(4..8) != Some(7u32.to_le_bytes().as_slice()) {
             return Err("缺少 PVM2 载荷".to_string());
         }
-        assets_pas2::initialize(assets_key)?;
-        native_so::initialize_wrap_key(native_so_key)?;
-        route_assets::initialize(route_assets_key)?;
+        assets_pas2::initialize(*assets_key)?;
+        native_so::initialize_wrap_key(*native_so_key)?;
+        route_assets::initialize(*route_assets_key)?;
         if let Some((code, mut key)) = xop {
-            let result = xop_pvm2::initialize(&code, &mut key);
-            xop_pvm2::wipe_key(&mut key);
-            result?;
+            xop_pvm2::initialize(&code, &mut key)?;
         }
         Ok(())
     })();
@@ -594,66 +737,105 @@ extern "C" fn f4(
     ctx: JObject,
     dex_data: JByteArray,
 ) -> jobjectArray {
-    if anti_debug::check() {
-        throw_loader_error(&mut env, "java/lang/RuntimeException", "S01", "dbg");
-        return std::ptr::null_mut();
-    }
-    let decoded = match decrypt_dex_files(&mut env, &ctx, &dex_data) {
-        Ok(files) => files,
-        Err(e) => {
-            throw_loader_error(&mut env, "java/lang/RuntimeException", "L10", e);
-            return std::ptr::null_mut();
+    let mut buffers = Vec::new();
+    let result = (|| -> Result<jobjectArray, String> {
+        let buffer_class = env
+            .find_class("java/nio/ByteBuffer")
+            .map_err(|e| e.to_string())?;
+        decrypt_dex_with_sink(&mut env, &ctx, &dex_data, |env, _, dex| {
+            let object = env
+                .call_static_method(
+                    &buffer_class,
+                    "allocateDirect",
+                    "(I)Ljava/nio/ByteBuffer;",
+                    &[JValue::Int(
+                        i32::try_from(dex.len()).map_err(|_| "DEX 超过直接缓冲区上限")?,
+                    )],
+                )
+                .and_then(|value| value.l())
+                .map_err(|e| e.to_string())?;
+            let buffer = JByteBuffer::from(object);
+            let address = env
+                .get_direct_buffer_address(&buffer)
+                .map_err(|e| e.to_string())?;
+            unsafe { std::ptr::copy_nonoverlapping(dex.as_ptr(), address, dex.len()) };
+            buffers.push((buffer, address, dex.len()));
+            Ok(())
+        })?;
+        let array = env
+            .new_object_array(buffers.len() as i32, &buffer_class, JObject::null())
+            .map_err(|e| e.to_string())?;
+        for (index, (buffer, _, _)) in buffers.iter().enumerate() {
+            env.set_object_array_element(&array, index as i32, buffer)
+                .map_err(|e| e.to_string())?;
         }
-    };
-    let buffer_class = match env.find_class("java/nio/ByteBuffer") {
-        Ok(class) => class,
-        Err(e) => {
-            throw_loader_error(&mut env, "java/lang/RuntimeException", "L13", e);
-            return std::ptr::null_mut();
-        }
-    };
-    let result = match env.new_object_array(
-        decoded.dex_files.len() as i32,
-        &buffer_class,
-        JObject::null(),
-    ) {
+        Ok(array.into_raw())
+    })();
+    match result {
         Ok(array) => array,
-        Err(e) => {
-            throw_loader_error(&mut env, "java/lang/RuntimeException", "L13", e);
-            return std::ptr::null_mut();
-        }
-    };
-    for (index, dex) in decoded.dex_files.iter().enumerate() {
-        let object = match env
-            .call_static_method(
-                &buffer_class,
-                "allocateDirect",
-                "(I)Ljava/nio/ByteBuffer;",
-                &[JValue::Int(dex.len() as i32)],
-            )
-            .and_then(|value| value.l())
-        {
-            Ok(object) => object,
-            Err(e) => {
-                throw_loader_error(&mut env, "java/lang/RuntimeException", "L13", e);
-                return std::ptr::null_mut();
+        Err(error) => {
+            // 局部 JNI 引用仍持有缓冲；失败时擦除已经移交的临时明文，不等待 GC。
+            for (_, address, length) in &buffers {
+                unsafe { std::ptr::write_bytes(*address, 0, *length) };
             }
-        };
-        let buffer = JByteBuffer::from(object);
-        let address = match env.get_direct_buffer_address(&buffer) {
-            Ok(address) => address,
-            Err(e) => {
-                throw_loader_error(&mut env, "java/lang/RuntimeException", "L13", e);
-                return std::ptr::null_mut();
-            }
-        };
-        unsafe { std::ptr::copy_nonoverlapping(dex.as_ptr(), address, dex.len()) };
-        if let Err(e) = env.set_object_array_element(&result, index as i32, &buffer) {
-            throw_loader_error(&mut env, "java/lang/RuntimeException", "L13", e);
-            return std::ptr::null_mut();
+            throw_loader_error(&mut env, "java/lang/RuntimeException", "L13", error);
+            std::ptr::null_mut()
         }
     }
-    result.into_raw()
+}
+
+/// 文件路径只保留一个解压后的 DEX，不建立整批 Java byte[][]。
+extern "C" fn extract_dex_directory(
+    mut env: JNIEnv,
+    _class: JClass,
+    ctx: JObject,
+    dex_data: JByteArray,
+    directory: JString,
+) -> jint {
+    let result = (|| -> Result<jint, String> {
+        use std::io::Write;
+        let directory: String = env
+            .get_string(&directory)
+            .map_err(|e| e.to_string())?
+            .into();
+        let root = std::path::Path::new(&directory);
+        if !std::fs::symlink_metadata(root)
+            .map_err(|e| e.to_string())?
+            .file_type()
+            .is_dir()
+        {
+            return Err("DEX 临时目录无效".into());
+        }
+        let mut count = 0;
+        decrypt_dex_with_sink(&mut env, &ctx, &dex_data, |_, index, bytes| {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o400);
+            }
+            let mut file = options
+                .open(root.join(format!("c{}.dex", index + 1)))
+                .map_err(|e| e.to_string())?;
+            let mut permissions = file.metadata().map_err(|e| e.to_string())?.permissions();
+            permissions.set_readonly(true);
+            file.set_permissions(permissions)
+                .map_err(|e| e.to_string())?;
+            file.write_all(bytes).map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            count += 1;
+            Ok(())
+        })?;
+        Ok(count)
+    })();
+    match result {
+        Ok(count) => count,
+        Err(error) => {
+            throw_loader_error(&mut env, "java/io/IOException", "L14", error);
+            -1
+        }
+    }
 }
 
 fn decrypt_dex_files(
@@ -661,16 +843,43 @@ fn decrypt_dex_files(
     ctx: &JObject,
     dex_data: &JByteArray,
 ) -> Result<bin_loader::DecodedPayload, String> {
-    let dex_bytes = env
-        .convert_byte_array(dex_data)
-        .map_err(|e| format!("读取 dex_data 失败: {e}"))?;
+    let mut files = zeroize::Zeroizing::new(Vec::new());
+    let mut decoded = decrypt_dex_with_sink(env, ctx, dex_data, |_, _, bytes| {
+        files.push(bytes.to_vec());
+        Ok(())
+    })?;
+    decoded.dex_files = files;
+    Ok(decoded)
+}
+
+fn decrypt_dex_with_sink<'local>(
+    env: &mut JNIEnv<'local>,
+    ctx: &JObject,
+    dex_data: &JByteArray,
+    mut visit: impl FnMut(&mut JNIEnv<'local>, usize, &[u8]) -> Result<(), String>,
+) -> Result<bin_loader::DecodedPayload, String> {
+    // DEX 两种输出都即时复查，并联动单向阻断和密钥清理，不只拒绝本次请求。
+    xop_pvm2::observe_environment(environment_signals());
+    if !protected_access_allowed(env) {
+        return Err("S01".into());
+    }
+    let mut dex_bytes = zeroize::Zeroizing::new(
+        env.convert_byte_array(dex_data)
+            .map_err(|e| format!("读取 dex_data 失败: {e}"))?,
+    );
     let payload = bin_loader::extract_from_dex_tail(&dex_bytes)
         .map_err(|e| format!("提取 MSHD payload 失败: {e}"))?;
+    let offset = dex_bytes.len() - payload.len();
+    let payload = &mut dex_bytes[offset..];
     let actual_signature = jni_get_actual_signature(env, ctx).map_err(|e| format!("e3: {e}"))?;
-    let mut decoded = bin_loader::parse_and_decompress_payload_with_fetch(
+    // 取钥在认证头解析时完成，DEX sink 随后执行；RefCell 保证两者不会重叠借用 JNI。
+    let jni = std::cell::RefCell::new(&mut *env);
+    let mut decoded = bin_loader::visit_payload_with_fetch(
         payload,
         actual_signature.as_bytes(),
-        |url, token, cert| jni_fetch_remote_ikm(env, ctx, url, token, cert),
+        |url, token, cert| jni_fetch_remote_ikm(&mut jni.borrow_mut(), ctx, url, token, cert),
+        true,
+        |index, bytes| visit(&mut jni.borrow_mut(), index, bytes),
     )
     .map_err(|e| format!("解密解压失败: {e}"))?;
     if !decoded.expected_signature.is_empty()
@@ -679,19 +888,25 @@ fn decrypt_dex_files(
             decoded.expected_signature.as_bytes(),
         )
     {
-        if let Some((_, key)) = decoded.xop_pvm2.as_mut() {
-            xop_pvm2::wipe_key(key);
-        }
         android_log_warn(env, "sg");
         return Err("e4".to_string());
     }
     if let Some((code, key)) = decoded.xop_pvm2.as_mut() {
         xop_pvm2::initialize(code, key)?;
     }
-    assets_pas2::initialize(decoded.assets_pas2_key)?;
-    native_so::initialize_wrap_key(decoded.native_so_key)?;
-    route_assets::initialize(decoded.route_assets_key)?;
+    assets_pas2::initialize(*decoded.assets_pas2_key)?;
+    native_so::initialize_wrap_key(*decoded.native_so_key)?;
+    route_assets::initialize(*decoded.route_assets_key)?;
     Ok(decoded)
+}
+
+// 新的解密请求与 PVM2 共享单向门禁；已交给业务的数据不在此处撤回。
+fn protected_access_allowed(env: &mut JNIEnv) -> bool {
+    let allowed = xop_pvm2::method_allowed();
+    if !allowed {
+        throw_loader_error(env, "java/lang/SecurityException", "S01", "保护访问已阻断");
+    }
+    allowed
 }
 
 // 两种解密入口和缓存入口共用回调；Java 仅在工作线程中访问网络。
@@ -723,13 +938,19 @@ fn jni_fetch_remote_ikm(
         return Err("K01".into());
     }
     let array = JByteArray::from(value);
-    let key = env.convert_byte_array(&array).map_err(|_| "K01")?;
+    let mut key = zeroize::Zeroizing::new(env.convert_byte_array(&array).map_err(|_| "K01")?);
     // JNI 拷贝后清除 Java 返回数组；不缓存、不写磁盘。
     let zeros = [0i8; 32];
+    for offset in (0..key.len()).step_by(zeros.len()) {
+        env.set_byte_array_region(
+            &array,
+            offset as i32,
+            &zeros[..(key.len() - offset).min(zeros.len())],
+        )
+        .map_err(|_| "K01")?;
+    }
     if key.len() != 32 {
         return Err("K01".into());
     }
-    env.set_byte_array_region(&array, 0, &zeros)
-        .map_err(|_| "K01")?;
-    Ok(key)
+    Ok(std::mem::take(&mut *key))
 }

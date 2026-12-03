@@ -15,13 +15,6 @@ fi
 
 required=(
   "docs/evidence/README.md"
-  "docs/evidence/threat-model.md"
-  "docs/evidence/attack-tree.md"
-  "docs/evidence/trust-boundaries.md"
-  "docs/evidence/metrics.md"
-  "docs/evidence/experiment-matrix.md"
-  "docs/evidence/chain-a-report.md"
-  "docs/evidence/chain-b-report.md"
   "scripts/evidence/collect_artifacts.py"
   "scripts/evidence/recovery_benchmark.py"
   "scripts/evidence/differential_test.py"
@@ -31,16 +24,16 @@ for file in "${required[@]}"; do
   test -s "$file" || { echo "缺少证据文件: $file" >&2; exit 1; }
 done
 
-grep -q "未验证" docs/evidence/chain-a-report.md || {
-  echo "chain-a-report.md 必须列出未验证项" >&2
+grep -q '^Chain A 未验证：' docs/evidence/README.md || {
+  echo "安全证据必须列出 Chain A 未验证项" >&2
   exit 1
 }
-grep -q "未验证" docs/evidence/chain-b-report.md || {
-  echo "chain-b-report.md 必须列出未验证项" >&2
+grep -q '^Chain B 未验证：' docs/evidence/README.md || {
+  echo "安全证据必须列出 Chain B 未验证项" >&2
   exit 1
 }
-grep -q "失败条件" docs/evidence/experiment-matrix.md || {
-  echo "experiment-matrix.md 必须包含失败条件" >&2
+grep -q "失败条件" docs/evidence/README.md || {
+  echo "安全证据必须包含失败条件" >&2
   exit 1
 }
 
@@ -64,12 +57,12 @@ elif [[ "$MODE" == "strict" ]]; then
 fi
 
 if [[ "$MODE" == "strict" ]]; then
-  grep -q "verified" docs/evidence/chain-a-report.md || {
-    echo "strict 模式要求 Chain A 至少包含 verified 结果" >&2
+  grep -Fq 'Chain A 状态：`verified`' docs/evidence/README.md || {
+    echo "strict 模式要求 Chain A 明确标记 verified" >&2
     exit 1
   }
-  grep -q "verified" docs/evidence/chain-b-report.md || {
-    echo "strict 模式要求 Chain B 至少包含 verified 结果" >&2
+  grep -Fq 'Chain B 状态：`verified`' docs/evidence/README.md || {
+    echo "strict 模式要求 Chain B 明确标记 verified" >&2
     exit 1
   }
 fi

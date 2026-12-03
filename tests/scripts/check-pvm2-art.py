@@ -5,6 +5,7 @@ from collections import Counter
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import subprocess
@@ -318,7 +319,10 @@ parser.add_argument('--serial', action='append', default=[], help='明确指定�
 parser.add_argument('--output', type=Path, default=ROOT / 'target/pvm2-art-checks')
 parser.add_argument('--min-api', type=int, choices=[23, 26], default=23, help='23 验证 D8 脱糖，26 验证原生接口默认方法')
 parser.add_argument('--without-resource-table', action='store_true', help='生成完全不带 resources.arsc 的 APK，默认保留合法空表')
+parser.add_argument('--native-assets', action='store_true', help='配合 Native 探针验证加密资源的 AAsset 原生读取与 overlay 激活顺序')
+parser.add_argument('--native-probe', action='store_true', help='另用 NDK 编译小型 JNI 库，检查启动等待及 SO 准备失败关闭')
 args = parser.parse_args()
+if args.native_assets and not args.native_probe:parser.error('--native-assets 需要 --native-probe')
 work = args.output.resolve()
 work.mkdir(parents=True, exist_ok=True)
 sdk_value = os.environ.get('ANDROID_SDK_ROOT') or os.environ.get('ANDROID_HOME')
@@ -340,6 +344,35 @@ def run(command):
 
 for name in ['classes', 'dex']:
     (work / name).mkdir(exist_ok=True)
+if args.native_probe:
+    SOURCE = SOURCE.replace('private int checks;', '''private static native int nativeProbe();
+    private void cacheFault(boolean repair) throws Exception {
+        java.io.File[] roots = getDir("mocika_native", 0).listFiles(f -> f.isDirectory() && f.getName().startsWith("mn-"));
+        if (roots == null || roots.length != 1) throw new AssertionError("测试缓存根不唯一");
+        java.io.File root = roots[0], backup = new java.io.File(root, "probe-backup");
+        java.io.File[] libraries = root.listFiles(f -> f.getName().endsWith(".so"));
+        if (libraries == null || libraries.length != 1) throw new AssertionError("测试库不唯一");
+        java.io.File target = libraries[0];
+        if (repair) {
+            if (!target.isDirectory() || !target.delete() || !backup.renameTo(target)) throw new AssertionError("测试缓存恢复失败");
+        } else if (!target.isFile() || !target.renameTo(backup) || !target.mkdir()) {
+            throw new AssertionError("未能制造 SO 原子替换失败");
+        }
+    }
+    private int checks;''')
+    SOURCE = SOURCE.replace('            RulesView parent =', '''            Log.e("Pvm2Regression", "PVM2_ACTIVITY_ENTER token=" + getIntent().getStringExtra("run_token"));
+            if (getIntent().getBooleanExtra("repair_cache", false)) cacheFault(true);
+            System.loadLibrary("pvm2startup");
+            check(nativeProbe() == 73, "启动前 SO 校验与 JNI 归属");
+            if (getIntent().getBooleanExtra("block_cache", false)) {
+                cacheFault(false);
+                Log.e("Pvm2Regression", "PVM2_CACHE_BLOCKED token=" + getIntent().getStringExtra("run_token"));
+                return;
+            }
+            RulesView parent =''')
+if args.native_assets:
+    SOURCE = SOURCE.replace('private static native int nativeProbe();', 'private static native int nativeProbe();\n    private static native int nativeAsset(android.content.res.AssetManager assets);\n    @Override public android.content.res.AssetManager getAssets() { return super.getAssets(); }')
+    SOURCE = SOURCE.replace('check(nativeProbe() == 73, "启动前 SO 校验与 JNI 归属");', 'check(nativeProbe() == 73, "启动前 SO 校验与 JNI 归属");\n            check(nativeAsset(getAssets()) == 1, "加密资源的 AAsset 原生读取");')
 (work / 'CompatibilityActivity.java').write_text(SOURCE)
 package = 'dev.mocika.shield.pvm2regression'
 (work / 'AndroidManifest.xml').write_text('<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="' + package + '"><uses-sdk android:minSdkVersion="23" android:targetSdkVersion="35"/><application android:label="PVM2 ART 回归" android:allowBackup="false"><activity android:name=".CompatibilityActivity" android:exported="true"/></application></manifest>')
@@ -384,18 +417,45 @@ public class RewriteSuper {
       }
     });
     var pool = new DexPool(Opcodes.getDefault());
-    for (var cls : rewriter.getDexFileRewriter().rewrite(dex).getClasses()) pool.internClass(cls);
+    var secondary = new DexPool(Opcodes.getDefault());
+    int moved = 0;
+    for (var cls : rewriter.getDexFileRewriter().rewrite(dex).getClasses()) {
+      if (cls.getType().endsWith("$RulesView;")) { secondary.internClass(cls); moved++; }
+      else pool.internClass(cls);
+    }
+    assert moved == 1 : "必须将规则类单独放入第二个 DEX，验证跨 DEX 继承、调用与状态";
     assert changed[0] > 0 && changed[1] > 0 : Arrays.toString(changed);
     var output = new FileDataStore(Path.of(args[0]).toFile()); try { pool.writeTo(output); } finally { output.close(); }
+    output = new FileDataStore(Path.of(args[1]).toFile()); try { secondary.writeTo(output); } finally { output.close(); }
   }
 }''')
 run(['javac', '--release', '17', '-cp', ROOT / 'tools/xop-pvm2-packer.jar', '-d', work, work / 'RewriteSuper.java'])
-run(['java', '-ea', '-cp', str(work) + os.pathsep + str(ROOT / 'tools/xop-pvm2-packer.jar'), 'RewriteSuper', work / 'dex/classes.dex'])
+run(['java', '-ea', '-cp', str(work) + os.pathsep + str(ROOT / 'tools/xop-pvm2-packer.jar'), 'RewriteSuper', work / 'dex/classes.dex', work / 'dex/classes2.dex'])
 with zipfile.ZipFile(work / 'base.apk') as base, zipfile.ZipFile(work / 'input-unsigned.apk', 'w') as archive:
     for entry in base.infolist():
         if not args.without_resource_table or entry.filename != 'resources.arsc':
             archive.writestr(entry, base.read(entry.filename))
     archive.write(work / 'dex/classes.dex', 'classes.dex')
+    archive.write(work / 'dex/classes2.dex', 'classes2.dex')
+    if args.native_probe:
+        ndk = Path(os.environ.get('ANDROID_NDK_ROOT') or sdk / 'ndk/29.0.14206865')
+        host = {'Darwin': 'darwin-x86_64', 'Linux': 'linux-x86_64', 'Windows': 'windows-x86_64'}[platform.system()]
+        cc = ndk / 'toolchains/llvm/prebuilt' / host / 'bin' / ('clang.exe' if platform.system() == 'Windows' else 'clang')
+        (work / 'probe.c').write_text('#include <jni.h>\nJNIEXPORT jint JNICALL Java_dev_mocika_shield_pvm2regression_CompatibilityActivity_nativeProbe(JNIEnv* e,jclass c){return 73;}\n')
+        if args.native_assets:
+            with (work / 'probe.c').open('a') as stream:stream.write('''#include <android/asset_manager_jni.h>
+#include <string.h>
+JNIEXPORT jint JNICALL Java_dev_mocika_shield_pvm2regression_CompatibilityActivity_nativeAsset(JNIEnv* e,jclass c,jobject manager){
+ AAssetManager* m=AAssetManager_fromJava(e,manager); if(!m)return 0;
+ AAsset* a=AAssetManager_open(m,"native-probe.txt",AASSET_MODE_BUFFER); if(!a)return 0;
+ char text[32]={0};int n=AAsset_read(a,text,sizeof(text));AAsset_close(a);
+ return n==15 && memcmp(text,"native-asset-ok",15)==0;
+}
+''')
+            archive.writestr('assets/native-probe.txt', b'native-asset-ok')
+        for abi, target in [('arm64-v8a', 'aarch64'), ('armeabi-v7a', 'armv7a'), ('x86', 'i686'), ('x86_64', 'x86_64')]:
+            run([cc, '--target=' + target + '-linux-' + ('androideabi' if abi == 'armeabi-v7a' else 'android') + '21', '-shared', '-fPIC', '-Wl,-z,max-page-size=16384', work / 'probe.c', '-landroid', '-o', work / 'libpvm2startup.so'])
+            archive.write(work / 'libpvm2startup.so', 'lib/' + abi + '/libpvm2startup.so')
 keystore = work / 'test.p12'
 if not keystore.exists():
     run(['keytool', '-genkeypair', '-noprompt', '-keystore', keystore, '-storetype', 'PKCS12', '-storepass:env', 'SHIELD_TEST_KS_PASS', '-keypass:env', 'SHIELD_TEST_KS_PASS', '-alias', 'probe', '-keyalg', 'RSA', '-validity', '365', '-dname', 'CN=Shellsmith ART Test'])
@@ -407,11 +467,17 @@ def sign(source, destination):
 
 sign('input-unsigned.apk', 'input.apk')
 protect = [cli, 'protect', '-i', work / 'input.apk', '-o', work / 'protected.apk', '--resources', ROOT / 'shield-stub/build/outputs/resources/resources.zip', '--apktool', ROOT / 'tools/apktool_3.0.3.jar', '--apksigner', ROOT / 'tools/apksigner.jar', '--profile', 'strict', '--ai-resistance', 'high', '--environment-policy', 'compatible', '--xop-pvm2-packer', ROOT / 'tools/xop-pvm2-packer.jar']
+if args.native_probe:
+    protect += ['--native-so-force-include', 'libpvm2startup.so']
 for name in ['RulesView', 'ChildView', 'RejectedView']:
     protect += ['--xop-true-vmp-prefix', 'L' + package.replace('.', '/') + '/CompatibilityActivity$' + name + ';']
 run(protect)
 sign('protected.apk', 'protected-signed.apk')
 report = json.loads((work / 'protected-signed.apk.protection.json').read_text())
+if args.native_assets:
+    with zipfile.ZipFile(work/'protected-signed.apk') as archive:
+        assert 'assets/native-probe.txt' not in archive.namelist()
+        assert archive.read('assets/protector/aenc/native-probe.txt')[:4]==b'PAS2'
 assert report['output_sha256'] == hashlib.sha256((work / 'protected-signed.apk').read_bytes()).hexdigest()
 assert any(row['descriptor'].endswith('->large(I)I') and row['input_instruction_bytes'] > 1024 and row['artifact_verified'] for row in report['methods'])
 counts = Counter()
@@ -434,22 +500,37 @@ assert counts['verified'] == 50 and len(report['methods']) == (57 if args.min_ap
 print('Java/D8 整包：50 个方法验证通过，初始化、桥接、同步声明和特殊对象契约保留。', flush=True)
 results = {'coverage': dict(counts), 'apk_sha256': report['output_sha256'],
            'resource_table': 'absent' if args.without_resource_table else 'empty', 'min_api': args.min_api,
+           'native_probe': args.native_probe, 'native_assets': args.native_assets,
            'source_sha256': hashlib.sha256(SOURCE.encode()).hexdigest(), 'devices': []}
 (work / 'result.json').write_text(json.dumps(results, ensure_ascii=False, indent=2) + '\n')
 for serial in args.serial:
     adb = [sdk / 'platform-tools/adb', '-s', serial]
     device = {'api': run(adb + ['shell', 'getprop', 'ro.build.version.sdk']).strip(),
               'abi': run(adb + ['shell', 'getprop', 'ro.product.cpu.abi']).strip(), 'scenarios': []}
-    for scenario, apk in [('baseline', 'input.apk'), ('protected-first', 'protected-signed.apk'),
-                          ('protected-cached', None), ('protected-update', 'protected-signed.apk'), ('baseline-restore', 'input.apk')]:
+    scenarios = [('baseline', 'input.apk'), ('protected-first', 'protected-signed.apk'),
+                 ('protected-cached', None), ('protected-update', 'protected-signed.apk'), ('baseline-restore', 'input.apk')]
+    if args.native_probe:
+        assert len(report['native_so']) == 4 and all(row['protected'] for row in report['native_so'])
+        scenarios[3:3] = [('protected-cache-block', None), ('protected-worker-failed', None), ('baseline-repair', 'input.apk')]
+    for scenario, apk in scenarios:
         if apk:
+            # 先结束自有样本，避免覆盖前台应用触发系统更新界面并丢失本次 Intent 标识。
+            run(adb + ['shell', 'am', 'force-stop', package])
             assert 'Success' in run(adb + ['install', '-r', work / apk])
+        # 安装返回后先让系统更新界面退场；不将其自动恢复的无标识启动计入样本。
+        time.sleep(3)
         run(adb + ['shell', 'am', 'force-stop', package])
+        assert not run(adb + ['shell', 'sh', '-c', "'pidof " + package + " || true'"]).strip(), '场景前进程仍在运行'
         # 只读取本次启动之后的日志；不清除设备日志或现有业务数据。
         stamp = run(adb + ['shell', 'date', "'+%m-%d %H:%M:%S.000'"]).strip()
         token = uuid.uuid4().hex
         marker = 'PVM2_REGRESSION_OK token=' + token + ' checks='
-        run(adb + ['shell', 'am', 'start', '-W', '-n', package + '/.CompatibilityActivity', '--es', 'run_token', token])
+        extra = ['--ez', 'block_cache', 'true'] if scenario == 'protected-cache-block' else ['--ez', 'repair_cache', 'true'] if scenario == 'baseline-repair' else []
+        if scenario == 'protected-cache-block': marker = 'PVM2_CACHE_BLOCKED token=' + token
+        wait = [] if scenario == 'protected-worker-failed' else ['-W']
+        start = run(adb + ['shell', 'am', 'start'] + wait + ['-n', package + '/.CompatibilityActivity', '--es', 'run_token', token] + extra)
+        if scenario != 'protected-worker-failed':
+            assert 'Status: ok' in start and 'PackageUpdateActivity' not in start and 'Warning: Activity not started' not in start, '系统更新界面拦截启动，不能当作本场景执行'
         logs = ''
         for _ in range(15):
             logs = run(adb + ['logcat', '-d', '-T', stamp, '-s', 'Pvm2Regression:E', 'AndroidRuntime:E', '*:S'])
@@ -458,10 +539,19 @@ for serial in args.serial:
             time.sleep(1)
         path = work / ('api' + device['api'] + '-' + scenario + '.log')
         path.write_text(logs)
+        if scenario == 'protected-worker-failed':
+            assert 'FATAL EXCEPTION' in logs and 'java.util.concurrent.ExecutionException' in logs and 'N62' in logs and 'Process: ' + package + ',' in logs, str(path)
+            assert 'PVM2_ACTIVITY_ENTER token=' + token not in logs, 'SO 准备失败却进入了 Activity'
+            device['scenarios'].append({'name': scenario, 'failed_closed': True})
+            continue
+        if scenario == 'protected-cache-block':
+            assert marker in logs and 'FATAL EXCEPTION' not in logs, str(path)
+            device['scenarios'].append({'name': scenario, 'fault_created': True})
+            continue
         match = re.search(re.escape(marker) + r'(\d+) pages=(\d+)', logs)
         assert match and 'FATAL EXCEPTION' not in logs, str(path)
         checks = int(match.group(1))
-        assert checks == 545, checks
+        assert checks == (546 if args.native_probe else 545) + int(args.native_assets), checks
         device['page_size'] = int(match.group(2))
         assert run(adb + ['shell', 'pidof', package]).strip(), str(path)
         device['scenarios'].append({'name': scenario, 'checks': checks})

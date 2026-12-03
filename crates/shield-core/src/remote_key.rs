@@ -107,6 +107,27 @@ pub struct ByosConnectionCheck {
     pub http_status: Option<u16>,
 }
 
+fn byos_agent(timeout: Duration) -> Result<ureq::Agent> {
+    use std::sync::Arc;
+    use ureq::rustls;
+
+    // 复用系统信任库，支持企业已部署的私有 CA；仍校验证书链和主机名。
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    ensure!(!roots.is_empty(), "无法读取 BYOS HTTPS 信任证书");
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(timeout)
+        .tls_config(Arc::new(tls))
+        .build())
+}
+
 pub fn check_connection(
     endpoint: &str,
     api_key: &str,
@@ -117,10 +138,7 @@ pub fn check_connection(
         &format!("{}/v1/keys/check", endpoint.trim_end_matches('/')),
         api_key,
         auth,
-        ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout(Duration::from_secs(10))
-            .build(),
+        byos_agent(Duration::from_secs(10))?,
     ))
 }
 
@@ -257,22 +275,73 @@ pub(crate) fn register_ikm(
     ensure!(ikm.len() == 32, "BYOS IKM 必须为 32 字节");
     register(
         &format!("{}/v1/keys/register", endpoint.trim_end_matches('/')),
-        ikm,
+        serde_json::json!({"ikm": STANDARD.encode(ikm), "auth_mode": auth.as_str(), "fetch_protocol": 2}),
         api_key,
         auth,
     )
 }
 
-fn register(url: &str, ikm: &[u8], api_key: &str, auth: ByosAuth) -> Result<String> {
+pub(crate) fn register_resource_group(
+    endpoint: &str,
+    api_key: &str,
+    build_id: &str,
+    group: &str,
+    key: &[u8; 32],
+) -> Result<String> {
+    let auth = ByosAuth::DeviceApproval;
+    validate_options(Some(endpoint), Some(api_key), Some(auth))?;
+    let token = register(
+        &format!(
+            "{}/v1/resource-keys/register",
+            endpoint.trim_end_matches('/')
+        ),
+        serde_json::json!({"ikm": STANDARD.encode(key), "auth_mode": auth.as_str(), "fetch_protocol": 2,
+                          "build_id": build_id, "resource_group": group}),
+        api_key,
+        auth,
+    )?;
+    ensure!(
+        token.starts_with("r_") && token.len() == 66,
+        "BYOS 资源组 token 与协议不匹配"
+    );
+    Ok(token)
+}
+
+pub(crate) fn register_ios_resource_group(
+    endpoint: &str,
+    api_key: &str,
+    build_id: &str,
+    group: &str,
+    app_id: &str,
+    environment: &str,
+    key: &[u8; 32],
+) -> Result<String> {
+    let auth = ByosAuth::DeviceApproval;
+    validate_options(Some(endpoint), Some(api_key), Some(auth))?;
+    let token = register(
+        &format!(
+            "{}/v1/ios-resource-keys/register",
+            endpoint.trim_end_matches('/')
+        ),
+        serde_json::json!({"ikm": STANDARD.encode(key), "app_id": app_id, "environment": environment,
+                          "build_id": build_id, "resource_group": group}),
+        api_key,
+        auth,
+    )?;
+    ensure!(
+        token.starts_with("i_") && token.len() == 66,
+        "App Attest 资源组 token 与协议不匹配"
+    );
+    Ok(token)
+}
+
+fn register(url: &str, body: serde_json::Value, api_key: &str, auth: ByosAuth) -> Result<String> {
     // 禁止重定向，避免构建凭据和 IKM 被转发给其他地址。
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(Duration::from_secs(15))
-        .build();
+    let agent = byos_agent(Duration::from_secs(15))?;
     let response = agent
         .post(url)
         .set("Authorization", &format!("Bearer {api_key}"))
-        .send_json(serde_json::json!({"ikm": STANDARD.encode(ikm), "auth_mode": auth.as_str(), "fetch_protocol": 2}))
+        .send_json(body)
         .map_err(|_| anyhow::anyhow!("BYOS 注册失败：请检查 HTTPS 服务、网络和构建端认证"))?;
     ensure!(response.status() == 200, "BYOS 注册必须返回 HTTP 200");
     let mut body = Vec::new();
@@ -409,7 +478,7 @@ mod tests {
             });
             let result = register(
                 &format!("http://{address}/v1/keys/register"),
-                &[42; 32],
+                serde_json::json!({"ikm": STANDARD.encode([42; 32]), "auth_mode": "device_approval", "fetch_protocol": 2}),
                 "private-api-key",
                 ByosAuth::DeviceApproval,
             );
@@ -559,6 +628,17 @@ mod tests {
             self,
             pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
         };
+        // 子进程独立设置证书来源，覆盖生产入口且不污染并行测试的环境。
+        if let Ok(url) = std::env::var("SHELLSMITH_BYOS_TLS_TEST_URL") {
+            let expected = std::env::var("SHELLSMITH_BYOS_TLS_TEST_RESULT").unwrap();
+            assert_eq!(
+                check_connection(&url, "test-only-key", ByosAuth::DeviceApproval)
+                    .unwrap()
+                    .code,
+                expected
+            );
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let openssl = |args: &[&str]| {
             let out = crate::utils::no_window_command("openssl")
@@ -583,6 +663,22 @@ mod tests {
             "-subj",
             "/CN=BYOS-local-test-CA",
         ]);
+        openssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            "other.key",
+            "-out",
+            "other.pem",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=BYOS-unrelated-test-CA",
+        ]);
+        std::fs::create_dir(dir.path().join("empty-certs")).unwrap();
         openssl(&[
             "req",
             "-newkey",
@@ -615,7 +711,6 @@ mod tests {
             "-out",
             "leaf.der",
         ]);
-        openssl(&["x509", "-in", "ca.pem", "-outform", "DER", "-out", "ca.der"]);
         openssl(&[
             "pkcs8", "-topk8", "-nocrypt", "-in", "leaf.key", "-outform", "DER", "-out", "key.der",
         ]);
@@ -634,19 +729,6 @@ mod tests {
                     )),
                 )
                 .unwrap(),
-        );
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(CertificateDer::from(
-                std::fs::read(dir.path().join("ca.der")).unwrap(),
-            ))
-            .unwrap();
-        let client_config = Arc::new(
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
         );
         for (trusted, hostname, expected) in [
             (true, "localhost", "ok"),
@@ -680,7 +762,11 @@ mod tests {
                 }
                 assert_eq!(expected, "ok");
                 let header = String::from_utf8(header).unwrap();
-                assert!(header.starts_with("POST /v1/keys/check HTTP/1.1"));
+                assert!(
+                    header.starts_with("POST /v1/keys/check HTTP/1.1"),
+                    "{:?}",
+                    header.lines().next()
+                );
                 let size: usize = header
                     .lines()
                     .find_map(|s| {
@@ -703,22 +789,30 @@ mod tests {
                 .unwrap();
                 stream.flush().unwrap();
             });
-            let agent = ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout(Duration::from_secs(3));
-            let agent = if trusted {
-                agent.tls_config(client_config.clone())
-            } else {
-                agent
-            }
-            .build();
-            let result = probe_connection(
-                &format!("https://{hostname}:{port}/v1/keys/check"),
-                "test-only-key",
-                ByosAuth::DeviceApproval,
-                agent,
+            let result = crate::utils::no_window_command(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "remote_key::tests::connection_probe_real_tls",
+                ])
+                .env(
+                    "SHELLSMITH_BYOS_TLS_TEST_URL",
+                    format!("https://{hostname}:{port}"),
+                )
+                .env("SHELLSMITH_BYOS_TLS_TEST_RESULT", expected)
+                .env(
+                    "SSL_CERT_FILE",
+                    dir.path()
+                        .join(if trusted { "ca.pem" } else { "other.pem" }),
+                )
+                .env("SSL_CERT_DIR", dir.path().join("empty-certs"))
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
             );
-            assert_eq!(result.code, expected);
             thread.join().unwrap();
         }
     }

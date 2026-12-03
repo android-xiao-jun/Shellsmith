@@ -1,20 +1,35 @@
 # BYOS HTTPS 密钥服务接入协议
 
-本文供实现密钥服务的后端开发者和部署人员使用。BYOS 指由使用方提供并管理自己的 HTTPS 密钥服务；Shellsmith 负责加固时注册产物密钥，以及 Android 应用启动时请求密钥。
+本文供实现密钥服务的后端开发者和部署人员使用。BYOS 指由使用方提供并管理自己的 HTTPS 密钥服务；Shellsmith 负责加固时注册密钥，以及应用运行时请求密钥。本文以 Android DEXB 取钥为主，并提供资源授权、风险事件和业务登录证明的接入入口。
 
-**协议版本：** APK 载荷采用 DEXB v7，取钥协议字段为 `fetch_protocol: 2`。接口路径中的 `/v1` 与取钥协议号是两个不同标识，必须按本文分别填写。
+**对应版本：** Shellsmith 1.12.0。Android 在线密钥载荷采用 DEXB v7，取钥协议字段仍为 `fetch_protocol: 2`。接口路径 `/v1`、取钥协议号、风险事件协议号和资源容器 SSR1 是不同标识，不能一起升号。
 
-**适用范围：** Android APK；设备授权要求输入应用的 `minSdkVersion >= 24`（Android 7.0），Google Play Integrity 授权要求 `minSdkVersion >= 29`（Android 10）。支持桌面 GUI 和 CLI `protect`。AAB、iOS、Android 4.4 兼容运行时不支持此接入方式。默认离线加固无需密钥服务。
+**适用范围：** Android APK 的设备授权要求输入应用的 `minSdkVersion >= 24`（Android 7.0），Google Play Integrity 授权要求 `minSdkVersion >= 29`（Android 10）。AAB 仅在提供显式业务资源清单时支持设备批准 BYOS，base DEX 与所选资源均走在线授权；不支持单独为普通 AAB 开启 BYOS 或选择 Play Integrity。iOS 支持的是 iOS 14+、App Attest 可用设备上的显式业务资源授权，不使用 Android DEXB 取钥协议。Android 4.4 兼容运行时不支持 BYOS。默认离线加固无需密钥服务。
 
-**服务端参考实现：** 需要可直接部署的 Go/PostgreSQL 参考实现、KMS/HSM 适配、管理员命令和部署验收步骤时，见 [BYOS 密钥服务端参考实现](byos-key-server-reference.md)。
 
 阅读顺序：
 
 1. [了解流程与职责](#流程与职责)
 2. [准备配置与密钥存储](#接入前准备)
-3. [实现三个 HTTPS 接口](#接口规范)
+3. [实现基础取钥接口](#接口规范)，再按需接入下表中的扩展
 4. [接入桌面端并生成 APK](#桌面端与命令行接入)
 5. [完成部署验收](#部署验收)
+
+## 1.12.0 接口与接入入口
+
+下列路径均追加到配置的 HTTPS 基础地址后；表内每个路径都使用 `POST`。
+
+| 能力 | 接口或客户端入口 | 接入要求与详细契约 |
+|---|---|---|
+| Android DEXB 取钥 | `/v1/keys/check`、`/v1/keys/register`、`/v1/keys/fetch` | 沿用本文的设备批准或 Play Integrity 协议 |
+| Android APK/AAB 显式资源授权 | `/v1/resource-keys/register`、`/v1/resource-keys/challenge`、`/v1/resource-keys/fetch` | 仅设备批准；独立资源组密钥与 `r_` token；见[资源协议](protected-resource-protocol.md) |
+| iOS 显式资源授权 | `/v1/ios-resource-keys/register`、`/v1/ios-resource-keys/challenge`、`/v1/ios-resource-keys/fetch` | App Attest、App ID 与环境绑定，使用独立 `i_` token；见[资源协议](protected-resource-protocol.md#ios-主应用接入) |
+| 风险上报与撤销回执 | `/v1/risk-events/challenge`、`/v1/risk-events/report` | 设备批准 Android 与启用 BYOS 资源的 iOS 按能力协商 v1/v2；Play-only 不启用；见[风险协议](byos-risk-events-v2.md) |
+| Android 业务登录持钥证明 | `MocikaInstallationProof.createBusinessLoginProof(context, challengeJson)` | 设备批准运行时的本地 Java API；挑战和登录接口由业务后端实现，不是新增 BYOS HTTP 路由；见[安装证明契约](business-authorization-integration.md#安装持钥证明) |
+
+已有服务无需为普通 DEXB 取钥改写原注册、取钥请求或摘要。启用资源保护前必须先部署对应资源接口；启用风险 v2 前必须先完成服务端验签、收据和版本持久化。`/v1/keys/check` 成功仅验证基础取钥服务，不能证明这些扩展已实现。
+
+[USB 受控离线预置](offline-key-provisioning.md)是另一种包外密钥交付方式，不调用上述 BYOS 接口，也不能与 BYOS 配置混用。桌面升级不会改写已安装应用；新的客户端能力需要重新加固并发布应用。
 
 ## 流程与职责
 
@@ -124,7 +139,7 @@ KMS/HSM 的适配必须满足三个操作：
 
 ## 接口规范
 
-三个接口均追加到 HTTPS 基础地址后：
+Android DEXB 的三个基础接口均追加到 HTTPS 基础地址后；资源、风险接口见前述独立契约：
 
 | 接口 | 调用方 | 身份校验 | 用途 |
 |---|---|---|---|
@@ -135,7 +150,7 @@ KMS/HSM 的适配必须满足三个操作：
 ### 通用约定
 
 - 基础地址使用 ASCII HTTPS，可带路径和端口，最长 2048 字符；禁止凭据、空白、反斜线、查询参数和片段。追加路径前移除末尾 `/`。
-- 正常验证 TLS 证书链与主机名，不重定向、不回退 HTTP。宿主应用的 Network Security Config 必须允许该服务；客户端未额外实现证书钉选。
+- 正常验证 TLS 证书链与主机名，不重定向、不回退 HTTP。桌面端与 CLI 的检查、DEX 及资源注册共用系统证书信任库；企业私有 CA 需按构建机平台配置信任。Android 使用设备自己的信任策略，宿主应用的 Network Security Config 必须允许该服务；构建机信任某 CA 不会自动让 APK 信任它。客户端未额外实现证书钉选，详见[证书信任配置](../usage.md#byos-https-证书信任)。
 - 请求与响应使用 JSON；成功状态为 HTTP 200，响应头设置 `Content-Type: application/json` 和 `Cache-Control: no-store`。
 - 服务端拒绝重复 JSON 键、未知字段、类型错误和超大请求。建议请求上限：检查 4 KiB、注册 16 KiB、取钥 64 KiB。客户端响应上限为 4096 字节。
 - 日志、网关和 APM 不得记录 Authorization、正文、IKM 或完整证明。接口错误只返回固定代码，不返回供应商详情、密钥标识或堆栈。
@@ -335,6 +350,22 @@ wrapped_ikm = BASE64_STANDARD(
 
 响应不得包含明文 `ikm`。客户端核对协议、模式、token 和 nonce；解密后校验长度及前 32 字节请求摘要，再提取 IKM，并继续验证 DEXB v7 载荷认证。任何一步失败都不能加载业务。
 
+### 可选风险 v2 能力与撤销
+
+支持风险 v2 的服务端可在成功取钥响应中额外返回以下字段，原响应字段保持不变：
+
+```json
+{
+  "risk_events_v2": { "authorization_version": 7 }
+}
+```
+
+仅支持风险上报的运行时使用此字段，且须先通过 OAEP 与请求摘要校验。字段缺失或为 `null` 时继续使用风险 v1；错误类型、无效整数或低于已观察版本的 v2 授权不能当作成功。授权版本为 0～2^63−1 的整数，同一服务与安装身份跨 token/资源组共享最大版本。
+
+能力声明只加入成功的 DEX/资源取钥响应，**不能加入 `/v1/keys/check` 响应**；检查接口仍严格只接受前述五个字段。事件仍使用 `/v1/risk-events/*`，不新增 `/v2` 路由，也不修改 `fetch_protocol: 2`。完整事件证据、摘要、重试和收据见[风险协议](byos-risk-events-v2.md)。
+
+服务端撤销后拒绝后续取钥；支持风险 v2 的客户端收到版本有效的当前撤销回执后，还会阻断本进程后续受保护访问。离线或尚未收到回执时不保证即时生效，既有资源租约最长 60 秒。管理员恢复授权后，已撤销的当前进程仍需重启并重新取钥；收据中的 `approved` 不能自行恢复访问。已加载代码及已交给业务的明文无法远程收回。
+
 ### 错误响应
 
 | HTTP 状态 | 含义 |
@@ -360,6 +391,7 @@ wrapped_ikm = BASE64_STANDARD(
 | K12 / K13 | DNS 解析失败 / TLS 证书或握手失败 |
 | K14 / K15 | 无法建立连接 / 其他网络读写失败 |
 | K16 | 密钥或密码算法操作失败 |
+| K17 | 当前进程已接受远程撤销；管理员恢复授权后，重启并重新取钥 |
 
 构建注册成功只证明桌面可以注册密钥。手机仍须独立通过 HTTPS、设备批准或 Play 校验，才能取到对应 IKM。排查时先确认客户端分类，再按服务端日志核对；不能通过放开所有设备或忽略 TLS 校验修复。
 
@@ -372,7 +404,7 @@ wrapped_ikm = BASE64_STANDARD(
 3. 最终签名证书 SHA-256 可留空，默认绑定输入 APK 的证书。Play 重签时填写最终应用签名证书，不是上传证书，并与服务端策略保持一致。
 4. 点击“测试连接”，通过后保存并使用配置。加固输出仍需签名，安装包的证书必须匹配配置。
 
-草稿无需先保存即可测试，测试不保存草稿。API key 保存后不返回表单；编辑时留空保留原凭据，改变地址或授权方式需重新填写。删除本地配置不会撤销服务器上的 token。重启桌面默认回到离线模式，已保存服务需重新选择。
+草稿无需先保存即可测试，测试不保存草稿。API key 保存后不返回表单；编辑时留空保留原凭据，改变地址或授权方式需重新填写。删除本地配置不会撤销服务器上的 token。重启桌面恢复上次选择的服务或本地离线模式；选中服务不代表其扩展接口已验收。
 
 本地配置以 `enc:v1` 加密存入 `shield.db`，独立随机存储密钥位于同目录 `byos-storage.key`。迁移前关闭应用，一并备份两者及既有证书目录；密钥丢失或损坏须恢复备份，不能替换成新文件。数据库和本地密钥共同泄漏时仍可解密。
 
@@ -388,7 +420,9 @@ shield protect -i app.apk -o protected-unsigned.apk \
 
 Play 模式改用 `--byos-auth play_integrity`；最终签名与输入不同则增加 `--runtime-cert-sha256 FINAL_64_HEX_CERT`。
 
-分发包须带上匹配资源：设备批准使用 `resources-byos.zip`，Play 使用 `resources-byos-play.zip`，默认离线使用 `resources.zip`。CLI 自动选择匹配资源并拒绝不兼容资源。源码构建方式见[构建文档](../ops/build.md)和 [BYOS 实现说明](byos-remote-key-plan.md)。
+APK 资源授权在上述设备批准配置上增加 `--protected-resource-manifest`。AAB 使用 `protect-aab`，必须同时提供业务资源清单、BYOS 地址和构建凭据，授权方式固定为设备批准；GUI 同样要求清单与设备批准配置同时选择。iOS 使用 `protect-ios --ios-config ...` 中的 `[protected_resources]` 配置，构建凭据从 `SHELLSMITH_IOS_BYOS_API_KEY` 读取；不套用 Android 的 `--byos-auth` 或取钥签名。清单、模块和应用读取入口见[资源协议](protected-resource-protocol.md)。
+
+分发包须带上匹配资源：设备批准使用 `resources-byos.zip`，Play 使用 `resources-byos-play.zip`，默认离线使用 `resources.zip`。CLI 自动选择匹配资源并拒绝不兼容资源。源码构建方式见[构建文档](../ops/build.md)和 [DEXB v7 格式与边界](internals.md#可选-byosdexb-v7)。
 
 ## 部署验收
 
@@ -402,6 +436,9 @@ Play 模式改用 `--byos-auth play_integrity`；最终签名与输入不同则�
 | Play 授权（仅此模式） | 最终 APK 经真实测试轨道安装，允许结果通过，错误版本/身份、无 GMS、Google 拒绝或超时均失败；不降级 |
 | 请求保护 | 错模式、公钥、签名、证书策略、时间、nonce、OAEP 参数和明文响应拒绝；并发重放最多一次成功 |
 | 完整启动 | 真实注册 → 授权 → 加密取钥 → 载荷解密 → 业务启动通过；首启、缓存启动、多进程均验证；断网失败，恢复网络后新请求可恢复 |
+| 显式资源（启用时） | 组注册、挑战、首次读取、租约到期、断网、错误组、重放、撤销及旧包兼容通过；AAB 按模块交付后读取，iOS 使用真实 App Attest 验收 |
+| 风险 v2（启用时） | 无能力声明仍发 v1；篡改证据拒绝，重试幂等；跨组旧版本不误封，当前撤销阻断后续访问，恢复后重启取钥 |
+| 业务登录证明（接入时） | 业务后端验证用途、挑战、账号与安装的权威批准状态，在事务内一次性消费挑战；签名正确不直接等于业务登录成功 |
 | 运行与运维 | 测量冷启动、缓存启动、ANR、时钟偏差和服务可用性；Play 另计配额；核对 APK/日志/报告无构建凭据或 IKM |
 
 设备批准模式应能在没有 Google 配置和依赖的环境中运行；Play 必需配置缺失应在服务启动检查中报错。各密钥后端必须使用实际适配实现验收，模拟服务或单元测试不能替代生产链路验证。
@@ -411,8 +448,8 @@ Play 模式改用 `--byos-auth play_integrity`；最终签名与输入不同则�
 - BYOS IKM 独立随机生成，不从本地项目种子派生，不写入 APK、项目备份或构建报告。加固电脑为加密载荷仍会在内存中持有 IKM；构建环境被控制时可能泄漏当次密钥。
 - 服务器可使用不同密钥后端，但手机协议固定使用上述 RSA-OAEP，载荷使用 ChaCha20-Poly1305；不支持任意 `alg` 协商或自动降级。URL、token、证书摘要和公钥是公开信息。
 - 设备签名证明持有被批准的设备密钥，不证明 APK 版本真实或系统可信。Android Keystore 私钥不可通过其 API 导出，但不保证所有设备都有硬件保护，也不提供此协议之外的远程硬件证明。见 [Android Keystore 边界](https://developer.android.com/privacy-and-security/keystore)。
-- Android 取钥客户端不将 IKM 落盘或跨进程缓存；业务加载可能产生应用私有解密 DEX 缓存，缓存启动仍需取钥。授权进程的 Hook、内存或缓存提取不在包外密钥能够单独防止的范围内。
-- 撤销影响后续取钥，不能收回已经进入授权进程的 IKM 或明文。服务端权限控制、密钥管理和实际链路验收均不可省略。
+- Android 取钥客户端不将 IKM 落盘或跨进程缓存；文件加载路径可能产生应用私有解密 DEX/SO 缓存，缓存启动仍需取钥。必须内存加载使用[单独的候选资源及限制](../usage.md#必须内存加载的内部候选)。授权进程的 Hook、内存或缓存提取不在包外密钥能够单独防止的范围内。
+- 撤销影响后续取钥；风险 v2 回执还能限制当前进程后续受保护访问，但不能收回已经交给业务的明文或任意已加载代码。服务端权限控制、密钥管理和实际链路验收均不可省略。
 
 ## 附录：请求摘要测试向量
 

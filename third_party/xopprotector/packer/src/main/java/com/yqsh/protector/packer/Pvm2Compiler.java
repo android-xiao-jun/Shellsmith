@@ -19,7 +19,8 @@ import java.util.Map;
  * 将 Dalvik 方法编译为 PVM2 v7 镜像，包含异常、数组、同步、多态及认证清理策略。
  */
 public final class Pvm2Compiler {
-    private static final int MAX_REGS = 32;
+    // ponytail: 寄存器映射长度为 u8，现有解释器已支持至 255；更大帧需升级镜像协议。
+    private static final int MAX_REGS = 255;
     private static final int MAX_CODE_UNITS = 4096;
     private static final int PACKED_SWITCH_IDENT = 0x0100;
     private static final int SPARSE_SWITCH_IDENT = 0x0200;

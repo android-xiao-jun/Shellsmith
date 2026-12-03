@@ -1,4 +1,5 @@
 use std::sync::Mutex;
+use zeroize::Zeroizing;
 
 use super::crypto;
 
@@ -7,12 +8,22 @@ const VERSION: u8 = 1;
 const HEADER_LEN: usize = 4 + 1 + 12 + 4;
 const MAX_ROUTE_ASSET_LEN: usize = 16 * 1024 * 1024;
 
-static KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+static KEY: Mutex<Option<Zeroizing<[u8; 32]>>> = Mutex::new(None);
 
 pub fn initialize(key: [u8; 32]) -> Result<(), String> {
-    *KEY.lock()
-        .map_err(|_| "route asset key state poisoned".to_string())? = Some(key);
+    let key = Zeroizing::new(key);
+    let mut state = KEY
+        .lock()
+        .map_err(|_| "route asset key state poisoned".to_string())?;
+    if super::xop_pvm2::is_blocked() {
+        return Err("S01".into());
+    }
+    *state = Some(key);
     Ok(())
+}
+
+pub fn clear() {
+    KEY.lock().unwrap_or_else(|error| error.into_inner()).take();
 }
 
 pub fn decrypt(data: &[u8], kind: u8) -> Result<Vec<u8>, String> {
@@ -36,6 +47,8 @@ pub fn decrypt(data: &[u8], kind: u8) -> Result<Vec<u8>, String> {
     let key = KEY
         .lock()
         .map_err(|_| "route asset key state poisoned".to_string())?
+        .as_ref()
+        .cloned()
         .ok_or_else(|| "route asset key is not initialized".to_string())?;
     let mut aad = b"mocika-shield/route-assets/v1".to_vec();
     aad.push(kind);
@@ -49,6 +62,18 @@ mod tests {
     use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn 清理路由密钥但保留在途自清理副本() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        initialize([0xa5; 32]).unwrap();
+        let snapshot = KEY.lock().unwrap().as_ref().unwrap().clone();
+        fn wipes_on_drop(_: &impl zeroize::ZeroizeOnDrop) {}
+        wipes_on_drop(&snapshot);
+        clear();
+        assert!(KEY.lock().unwrap().is_none());
+        assert_eq!(*snapshot, [0xa5; 32]);
+    }
 
     fn blob(plaintext: &[u8], key: &[u8; 32], kind: u8) -> Vec<u8> {
         let nonce = [7u8; 12];

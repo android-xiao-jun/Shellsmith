@@ -24,17 +24,21 @@ final class DexCache {
     private static final String KEY_COUNT = "dev.mocika.shield.CACHE_DEX_COUNT";
     private static final String KEY_ROOT = "dev.mocika.shield.CACHE_ROOT_SHA256";
     private static final int SCHEMA = 1;
-    private static final int BUFFER_SIZE = 8192;
+    private static final int BUFFER_SIZE = 64 * 1024;
 
     private DexCache() {}
 
     /** 三种加载路径共用：按 ZIP 声明长度读满，避免整块缓冲的二次复制。 */
     static byte[] readPayload(File apk) throws Exception {
+        return readPayload(apk, "classes.dex", 256 * 1024 * 1024);
+    }
+
+    static byte[] readPayload(File apk, String entryName, int maximum) throws Exception {
         try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(apk)) {
-            java.util.zip.ZipEntry entry = zip.getEntry("classes.dex");
+            java.util.zip.ZipEntry entry = zip.getEntry(entryName);
             if (entry == null) throw new SecurityException("L04");
             long size = entry.getSize();
-            if (size <= 0 || size > 256 * 1024 * 1024) throw new SecurityException("L05");
+            if (size <= 0 || size > maximum) throw new SecurityException("L05");
             byte[] bytes = new byte[(int) size];
             try (DataInputStream input = new DataInputStream(zip.getInputStream(entry))) {
                 input.readFully(bytes);
@@ -45,23 +49,26 @@ final class DexCache {
     }
 
     static List<File> load(Context context) throws Exception {
+        return load(context, true);
+    }
+
+    static List<File> load(Context context, boolean restoreRuntime) throws Exception {
+        MemoryRuntimeProfiler profiler = MemoryRuntimeProfiler.start();
         Identity identity = readIdentity(context);
         long versionCode = getVersionCode(context);
         File baseDir = context.getDir("app_dex", Context.MODE_PRIVATE);
         String cacheName = "v" + versionCode + "-" + identity.root.substring(0, 16);
         File cacheDir = new File(baseDir, cacheName);
+        if (profiler != null) profiler.stage("cache_identity", identity.count, 0);
 
         if (cacheDir.exists()) {
             if (validate(cacheDir, identity)) {
-                Ld.initializeEmbeddedRuntime(context);
+                if (profiler != null) profiler.stage("cache_dex_hash", identity.count, 0);
+                if (restoreRuntime) Ld.initializeEmbeddedRuntime(context);
+                if (profiler != null) profiler.stage(restoreRuntime ? "cache_runtime" : "cache_runtime_deferred", identity.count, 0);
                 return files(cacheDir, identity.count);
             }
             removeInvalidCache(cacheDir);
-        }
-
-        byte[][] dexes = Ld.decryptDexBytes(context);
-        if (dexes == null || dexes.length != identity.count) {
-            throw new SecurityException("C01");
         }
 
         File temporary = new File(baseDir, cacheName + ".tmp");
@@ -69,35 +76,49 @@ final class DexCache {
             throw new SecurityException("C02");
         }
         if (!temporary.mkdirs()) throw new SecurityException("C03");
-
-        for (int i = 0; i < dexes.length; i++) {
-            File output = new File(temporary, fileName(i));
-            try (FileOutputStream stream = new FileOutputStream(output)) {
-                if (!output.setReadOnly()) throw new SecurityException("C04");
-                stream.write(dexes[i]);
-                stream.flush();
-                stream.getFD().sync();
+        try {
+            if (Ld.extractDexDirectory(context, temporary) != identity.count) {
+                throw new SecurityException("C01");
             }
+            if (!validateDexFiles(temporary, identity)) {
+                deleteRecursive(temporary);
+                throw new SecurityException("C05");
+            }
+            File done = new File(temporary, DONE);
+            if (!done.createNewFile() || !done.setReadOnly()) {
+                deleteRecursive(temporary);
+                throw new SecurityException("C06");
+            }
+            if (cacheDir.exists() && !deleteRecursive(cacheDir)) {
+                deleteRecursive(temporary);
+                throw new SecurityException("C07");
+            }
+            if (!temporary.renameTo(cacheDir)) {
+                deleteRecursive(temporary);
+                throw new SecurityException("C08");
+            }
+            cleanOldCaches(baseDir, cacheName);
+            return files(cacheDir, identity.count);
+        } finally {
+            // 失败只清理临时目录；完整摘要和 .done 校验通过后才发布。
+            if (temporary.exists() && !deleteRecursive(temporary)) Log.w(TAG, "C12");
         }
-        if (!validateDexFiles(temporary, identity)) {
-            deleteRecursive(temporary);
-            throw new SecurityException("C05");
+    }
+
+    static void wipe(byte[][] dexes) {
+        if (dexes != null) for (byte[] dex : dexes) {
+            if (dex != null) java.util.Arrays.fill(dex, (byte) 0);
         }
-        File done = new File(temporary, DONE);
-        if (!done.createNewFile() || !done.setReadOnly()) {
-            deleteRecursive(temporary);
-            throw new SecurityException("C06");
+    }
+
+    static void clear(Context context) throws Exception {
+        File directory = context.getDir("app_dex", Context.MODE_PRIVATE);
+        if (!isDirectChild(new File(context.getApplicationInfo().dataDir), directory)) {
+            throw new SecurityException("C13");
         }
-        if (cacheDir.exists() && !deleteRecursive(cacheDir)) {
-            deleteRecursive(temporary);
-            throw new SecurityException("C07");
-        }
-        if (!temporary.renameTo(cacheDir)) {
-            deleteRecursive(temporary);
-            throw new SecurityException("C08");
-        }
-        cleanOldCaches(baseDir, cacheName);
-        return files(cacheDir, identity.count);
+        File[] children = directory.listFiles();
+        if (children == null) throw new SecurityException("C13");
+        for (File child : children) removeInvalidCache(child);
     }
 
     static boolean validate(File cacheDir, Identity identity) throws Exception {
@@ -159,6 +180,10 @@ final class DexCache {
                 context.getPackageName(), PackageManager.GET_META_DATA);
         Bundle metadata = info.metaData;
         if (metadata == null) throw new SecurityException("C09");
+        // 所有文件加载入口共用此处；组件工厂缺失时也不能把必须内存模式降级。
+        if (metadata.getBoolean("dev.mocika.shield.MEMORY_DEX_REQUIRED", false)) {
+            throw new SecurityException("R16");
+        }
         int schema = metadata.getInt(KEY_SCHEMA, -1);
         int count = metadata.getInt(KEY_COUNT, -1);
         String root = metadata.getString(KEY_ROOT);
@@ -178,7 +203,7 @@ final class DexCache {
         return "c" + (zeroBasedIndex + 1) + ".dex";
     }
 
-    private static boolean isDirectChild(File parent, File child) throws Exception {
+    static boolean isDirectChild(File parent, File child) throws Exception {
         if (parent == null) return false;
         File canonical = child.getCanonicalFile();
         return canonical.getParentFile().equals(parent.getCanonicalFile())
@@ -195,7 +220,7 @@ final class DexCache {
         }
     }
 
-    private static boolean deleteRecursive(File file) {
+    static boolean deleteRecursive(File file) {
         boolean success = true;
         try {
             // 只删除链接本身，不能沿缓存中的链接递归到其他目录。
@@ -226,7 +251,7 @@ final class DexCache {
         digest.update(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array());
     }
 
-    private static String hex(byte[] bytes) {
+    static String hex(byte[] bytes) {
         StringBuilder output = new StringBuilder(bytes.length * 2);
         for (byte value : bytes) output.append(String.format("%02x", value & 0xff));
         return output.toString();

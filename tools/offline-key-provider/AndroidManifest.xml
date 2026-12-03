@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.shellsmith.offlinekeys">
+    <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="35" />
+    <application android:allowBackup="false" android:label="Shellsmith 离线密钥" android:debuggable="false">
+        <provider android:name=".KeyProvider" android:authorities="dev.shellsmith.offlinekeys" android:exported="true" />
+    </application>
+</manifest>

@@ -88,7 +88,7 @@ pub fn configure_gate(policy: i32) -> bool {
         .map(|mut gate| gate.configure(policy))
         .unwrap_or(false);
     if !allowed {
-        unsafe { mocika_xop_pvm2_block() };
+        block_runtime();
     }
     allowed
 }
@@ -101,7 +101,7 @@ pub fn observe_environment(signals: i32) -> i32 {
     if allowed {
         signals
     } else {
-        unsafe { mocika_xop_pvm2_block() };
+        block_runtime();
         signals | 8
     }
 }
@@ -112,9 +112,21 @@ pub fn method_allowed() -> bool {
         .map(|mut gate| gate.entry(Instant::now(), super::environment_signals))
         .unwrap_or(false);
     if !allowed {
-        unsafe { mocika_xop_pvm2_block() };
+        block_runtime();
     }
     allowed
+}
+
+pub fn is_blocked() -> bool {
+    GATE.lock().map(|gate| gate.policy == 3).unwrap_or(true)
+}
+
+fn block_runtime() {
+    // 不持有门禁锁时清理各密钥状态，避免与初始化的状态锁形成反向锁顺序。
+    unsafe { mocika_xop_pvm2_block() };
+    super::assets_pas2::clear();
+    super::native_so::clear();
+    super::route_assets::clear();
 }
 
 pub fn wipe_key(key: &mut [u8; 16]) {

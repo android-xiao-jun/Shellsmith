@@ -1,86 +1,26 @@
-# Shellsmith 文档总览
+﻿# Shellsmith 文档
 
-本文档目录面向维护者和发布人员，用于快速定位构建、使用、设计和流程资料。用户快速开始优先阅读根目录 [README.md](../README.md)。
+从[官网](https://kairowan.github.io/Shellsmith/)、[在线文档](https://kairowan.github.io/Shellsmith/docs/)、[README](../README.md)或[使用指南](usage.md)开始。在线文档由本目录自动生成，不另存正文。历史版本交给[发布记录](../.github/release-notes/versions/)与 Git；不维护路线图、逐轮日记或重复设计说明。
 
-## 当前工程概览
+| 需要了解 | 文档 |
+|---|---|
+| GUI、证书、CLI、资源与界面选项 | [使用指南](usage.md) |
+| Android SO 加固、PSO4、强制纳入与逐库报告 | [SO 加固指南](native-so.md) |
+| MCP 工具及 Agent 接入 | [MCP](mcp.md) |
+| 开发环境、编译与 API 19 工具链 | [编译指南](ops/build.md) |
+| 安装、签名、崩溃及问题反馈 | [排障](ops/troubleshooting.md) |
+| 模块接线、包格式、密钥与 Native 打包 | [技术内参](design/internals.md) |
+| 渠道包写入与 Android 端接入 | [渠道包设计](design/channel-packaging.md) |
+| 缓存认证、环境策略和原生归档 | [运行时安全](design/runtime-security.md) |
+| iOS 工程接入、签名与限制 | [iOS](design/ios-hardening.md) |
+| BYOS 取钥服务接口 | [HTTPS 协议](design/byos-key-server.md) |
+| 风险事件、签名、授权版本与撤销 | [风险协议](design/byos-risk-events-v2.md) |
+| USB 离线预置、升级与撤销 | [受控预置](design/offline-key-provisioning.md) |
+| 业务授权、登录持钥证明与防重放 | [后端接入](design/business-authorization-integration.md) |
+| Android/iOS 显式业务资源授权 | [资源协议](design/protected-resource-protocol.md) |
+| 统计、错误报告、应用分享与维护 | [数据说明](ops/telemetry.md) |
+| 兼容矩阵、设备回归与发布门禁 | [测试清单](process/test-checklist.md) |
+| 版本、打包、签名更新和发布 | [发布流程](process/release.md) |
+| 威胁边界、A/B 证据状态与复现 | [安全证据](evidence/README.md) |
 
-Shellsmith 是 Android 与 iOS 双平台应用加固工具。Android 流程加密 DEX 并由壳运行时完成签名校验和加载；iOS 流程从 Xcode 源码工程接入选择性 Swift 字符串保护、RASP、Apple 原生归档和签名验证。
-
-仓库内主要模块：
-
-| 模块 | 说明 |
-|------|------|
-| `crates/shield-core/` | Rust 共享核心库，承载 APK 加固、签名、ZIP 对齐、Java/工具探测等共用能力 |
-| `crates/shield-ios/` | iOS 工程检查、工作副本、Swift Package 接入、Xcode Archive/导出及签名验证 |
-| `apps/shield-cli/` | Rust CLI，负责参数解析、终端输出与 JSON 进度协议 |
-| `apps/shellsmith-mcp/` | MCP stdio 服务，把全部 CLI 能力暴露给其他 Agent，不包含模型或 UI |
-| `shield-stub/` | Android 壳模块，包含 Java 壳层和 Rust JNI native 库 |
-| `native-vmp/` | 源码/bitcode 阶段的选择性 LLVM Native VMP Pass、解释器和 CMake 接入 |
-| `apps/shield-gui/` | Tauri v2 + React 桌面 GUI，唯一正式 GUI，目标覆盖 Linux / macOS / Windows |
-| `scripts/` | 构建、版本同步、发布脚本 |
-| `tools/` | `apktool`、`apksigner` 等外部工具 |
-
-## 阅读路线
-
-| 场景 | 建议阅读 |
-|------|----------|
-| 第一次使用 | [../README.md](../README.md)、[usage.md](usage.md) |
-| 配置开发环境 | [ops/environment.md](ops/environment.md) |
-| 从源码构建 | [ops/build.md](ops/build.md) |
-| 接入 MCP / 其他 Agent | [mcp.md](mcp.md) |
-| 本地排障 | [ops/troubleshooting.md](ops/troubleshooting.md) |
-| 查看维护统计方案 | [ops/project-statistics.md](ops/project-statistics.md) |
-| 查看匿名使用统计方案 | [ops/telemetry.md](ops/telemetry.md) |
-| 查看匿名失败分类与确认发送报告方案 | [design/failure-diagnostics.md](design/failure-diagnostics.md) |
-| 部署失败诊断、按版本查询及回滚 | [ops/failure-diagnostics.md](ops/failure-diagnostics.md) |
-| 按应用记忆选择的加固与签名使用情况分享（Beta.6 起） | [design/application-usage-sharing.md](design/application-usage-sharing.md)、[实施计划](superpowers/plans/2026-09-18-application-usage-sharing.md)、[运维步骤](ops/application-usage-sharing.md) |
-| 理解加固实现 | [design/internals.md](design/internals.md)、[design/architecture.md](design/architecture.md) |
-| 规划关键方法虚拟化、覆盖核验与运行时保护升级 | [design/android-code-protection-upgrade.md](design/android-code-protection-upgrade.md) |
-| 接入和维护 iOS 加固 | [design/ios-hardening.md](design/ios-hardening.md)、[实施计划](superpowers/plans/2026-09-24-ios-hardening-integration.md) |
-| 了解 Native 库打包、`extractNativeLibs` 与 16 KB 兼容设计 | [design/native-library-packaging.md](design/native-library-packaging.md) |
-| 了解渠道包写入格式与签名块约束 | [design/channel-packaging.md](design/channel-packaging.md) |
-| 实现或部署 BYOS 密钥服务端 | [design/byos-key-server.md](design/byos-key-server.md)、[design/byos-key-server-reference.md](design/byos-key-server-reference.md)、[design/byos-key-model.md](design/byos-key-model.md) |
-| 接入源码级 LLVM Native VMP | [../native-vmp/README.md](../native-vmp/README.md) |
-| 了解旧 SDK 附带不支持 ABI 时的确认与排除策略 | [design/unsupported-abi.md](design/unsupported-abi.md) |
-| 了解 Native 库名去品牌化与按任务别名方案 | [design/native-library-alias.md](design/native-library-alias.md) |
-| 了解 Stub DEX 最小化、能力变体与二阶段加载实验 | [design/stub-dex-minimization.md](design/stub-dex-minimization.md) |
-| 了解运行时安全、缓存认证与 Root 策略规划 | [design/runtime-security.md](design/runtime-security.md) |
-| 验证 REA 分析抵抗与 APK 离线恢复边界 | [design/rea-resilience.md](design/rea-resilience.md) |
-| 了解 API 31 以上内存 DEX 正式接入边界 | [design/memory-dex-production.md](design/memory-dex-production.md) |
-| 了解 DEX 结构与方法代码分离研究 | [design/dex-code-separation.md](design/dex-code-separation.md) |
-| 了解工具链轻量化、CI 与 Gradle 集成规划 | [design/toolchain-modernization.md](design/toolchain-modernization.md) |
-| 了解可选资源文件保护边界 | [design/asset-protection.md](design/asset-protection.md) |
-| 规划 ARouter/TheRouter 路由 assets 加密 | [design/route-assets-protection.md](design/route-assets-protection.md) |
-| 了解 Android 4.4 工控兼容方案 | [design/android-4.4-compatibility.md](design/android-4.4-compatibility.md) |
-| 查看 AAB 加固可行性结论与后续规划 | [design/aab-feasibility.md](design/aab-feasibility.md) |
-| 维护 GUI | [design/gui.md](design/gui.md) |
-| 排查中文证书 Alias 与 Java 输出编码 | [中文 Alias 修复计划与回归记录](superpowers/plans/2026-09-16-keytool-chinese-alias.md) |
-| 规划目录重构 | [design/refactor-plan.md](design/refactor-plan.md) |
-| 发布新版本 | [process/release.md](process/release.md) |
-| 管理分支与 PR | [process/release.md](process/release.md#main-分支保护规则) |
-| 发布前回归 | [process/test-checklist.md](process/test-checklist.md) |
-| 反馈问题 | [process/support.md](process/support.md) |
-| 提交或评审功能建议 | [process/feature-requests.md](process/feature-requests.md) |
-| 提交代码 | [process/commit-convention.md](process/commit-convention.md) |
-| 查看当前安全态势与后续更新计划 | [process/roadmap.md](process/roadmap.md) |
-| 追溯已完成版本与旧研究过程 | [process/roadmap-history.md](process/roadmap-history.md) |
-
-## 文档归类
-
-| 目录 | 放置内容 |
-|------|----------|
-| `ops/` | 环境配置、构建、本地排障等操作手册 |
-| `design/` | 架构、内部格式、GUI 设计与维护约束 |
-| `process/` | 提交规范、版本管理、发布流程、问题反馈、路线图 |
-
-## 维护规则
-
-- 根目录 `README.md` 保持用户视角，只放快速开始、功能概览和最少量原理说明。
-- `AGENTS.md` 只保留项目专属高优先级约束和文档导航，详细流程放入 `docs/`。
-- 涉及构建命令、发布产物命名、版本同步规则时，同时核对 `Makefile` 和 `scripts/`。
-- 文档中描述路线图功能时直接写功能名称，不使用内部追踪编号。
-
-- [BYOS HTTPS 密钥服务](design/byos-key-server.md)：用户自建服务所需信息、接口与联调要求。
-- [BYOS 密钥服务端参考实现](design/byos-key-server-reference.md)：Go/PostgreSQL 参考实现、KMS/HSM 后端、部署和运维手册。
-- [证据目录](evidence/README.md)：威胁模型、攻击树、实验矩阵、Chain A/B 报告和发布前证据门禁。
-- [1.10.0-rc 验收与稳定版门槛](process/1.10.0-rc-acceptance.md)：真机矩阵、BYOS、AAB 本地链和稳定版条件。
+当前规则只在对应入口维护；删除或合并时同步修改链接及脚本检查。文档结构齐全不等于已通过设备、渠道或真实服务验收。

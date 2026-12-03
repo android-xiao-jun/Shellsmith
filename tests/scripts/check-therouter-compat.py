@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import subprocess
 import time
-import uuid
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -54,7 +53,7 @@ results = []
 adb = [sdk / 'platform-tools/adb', '-s', args.serial] if args.serial else None
 if adb and 'package:' in run(adb + ['shell', 'pm', 'path', PACKAGE], check=False):
     raise SystemExit('设备已存在同名测试包，拒绝覆盖')
-for mode in ['asm', 'index', 'unknown']:
+for mode in ['asm', 'index', 'scan', 'scan_extra', 'scan_field', 'scan_array', 'unknown']:
     directory = work / mode
     classes, dex = directory / 'classes', directory / 'dex'
     classes.mkdir(parents=True, exist_ok=True)
@@ -69,7 +68,7 @@ for mode in ['asm', 'index', 'unknown']:
         'TheRouterServiceProvideInjecter': 'package a; public class TheRouterServiceProvideInjecter { public static final boolean asm=' + str(mode == 'asm').lower() + '; }',
         'ARouterRoute': 'package com.alibaba.android.arouter.routes; class ARouter$$Root$$test {}',
     }
-    if mode == 'index':
+    if mode in ('index', 'scan', 'scan_extra', 'scan_field', 'scan_array'):
         sources['RenamedIndex'] = base + '''public class RenamedIndex {
           private static final java.util.List<Object> s=new java.util.ArrayList<>(), r=new java.util.ArrayList<>();
           private static final java.util.Map<Class<?>,java.lang.reflect.Method> a=new java.util.HashMap<>();
@@ -94,6 +93,26 @@ for mode in ['asm', 'index', 'unknown']:
           for(Object o:RenamedIndex.getRouterMapIndex()) o.getClass().getMethod("init").invoke(o);
           RenamedIndex.getAutowiredIndex().get(Target.class).invoke(null,target);
         '''
+        if mode == 'scan_extra':
+            registration = registration.replace('java.util.Enumeration<String> names=file.entries();',
+                'if(!file.getName().equals(getApplicationInfo().sourceDir)) throw new AssertionError("真实 DexFile 名称变化"); java.util.Enumeration<String> names=file.entries();')
+        if mode in ('scan_field', 'scan_array'):
+            sources['Handle'] = base + '''public class Handle {
+              public static dalvik.system.DexFile file;
+              public static void check(){if(file==null || file.getName()==null)throw new AssertionError("句柄字段失效");}
+              public static void array(dalvik.system.DexFile[] files){if(files.length!=1 || files[0].getName()==null)throw new AssertionError("句柄数组失效");}
+            }'''
+            operation = ('Handle.file=file; Handle.check();' if mode == 'scan_field'
+                         else 'Handle.array(new dalvik.system.DexFile[]{file});')
+            registration = registration.replace('java.util.Enumeration<String> names=file.entries();',
+                                                 operation + ' java.util.Enumeration<String> names=file.entries();')
+        if mode == 'scan':
+            registration += '''
+              try {
+                // 生成索引已取代 APK 枚举，兼容句柄不得再打开或校验 DEX。
+                Class.forName("dev.mocika.shield.compat.TheRouterEntries").getConstructor(String.class).newInstance("/does-not-exist.dex");
+              } catch(ClassNotFoundException originalInput) {}
+            '''
     else:
         registration = '''new a.ServiceProvider__TheRouter__test().init();
           new a.RouterMap__TheRouter__test().init(); Target__TheRouter__Autowired.inject(target);'''
@@ -102,9 +121,16 @@ for mode in ['asm', 'index', 'unknown']:
         Target target=new Target();
     ''' + registration + '''
         if(State.services!=1 || State.routes!=1 || target.value!=47 || Business.calc(7)!=52) throw new AssertionError("注册结果不一致");
-        android.util.Log.i("RouterCompatProbe","THEROUTER_OK "+getIntent().getStringExtra("token"));
+        android.util.Log.i("RouterCompatProbe","THEROUTER_OK MODE");
       } catch(Exception e) { throw new RuntimeException(e); } }
     }'''
+    sources['MainActivity'] = sources['MainActivity'].replace('THEROUTER_OK MODE', 'THEROUTER_OK ' + mode)
+    if mode in ('scan', 'scan_extra', 'scan_field', 'scan_array'):
+        # 模拟 R8 已移除原 getter 名称，仍通过 sourceDir 枚举并执行原注册链路。
+        for name, source in list(sources.items()):
+            for before, after in [('getServiceProviderIndex', 's'), ('getRouterMapIndex', 'r'), ('getAutowiredIndex', 'a')]:
+                source = source.replace(before, after)
+            sources[name] = source
     files = []
     for name, source in sources.items():
         path = directory / (name + '.java')
@@ -156,18 +182,23 @@ for mode in ['asm', 'index', 'unknown']:
                 if apk:
                     assert 'Success' in run(adb + ['install', '-r', apk])
                     installed = True
+                # 安装替换后的旧 Activity 清理尚未结束时立即启动会得到 UNKNOWN/0。
+                time.sleep(2)
                 run(adb + ['shell', 'am', 'force-stop', PACKAGE])
-                token = uuid.uuid4().hex
-                run(adb + ['shell', 'am', 'start', '-W', '-n', PACKAGE + '/.MainActivity', '--es', 'token', token])
+                assert not run(adb + ['shell', 'pidof', PACKAGE], check=False).strip()
+                started = run(adb + ['shell', 'am', 'start', '-W', '-n', PACKAGE + '/.MainActivity'])
+                assert 'LaunchState: COLD' in started, started
+                pid = run(adb + ['shell', 'pidof', PACKAGE]).strip()
+                assert pid.isdigit()
                 logs = ''
                 for _ in range(10):
-                    logs = run(adb + ['logcat', '-d', '-s', 'RouterCompatProbe:I', 'AndroidRuntime:E', '*:S'])
-                    if 'THEROUTER_OK ' + token in logs:
+                    logs = run(adb + ['logcat', '-d', '--pid=' + pid, '-s', 'RouterCompatProbe:I', 'AndroidRuntime:E', '*:S'])
+                    if 'THEROUTER_OK ' + mode in logs:
                         break
                     time.sleep(1)
                 (directory / (scenario + '.log')).write_text(logs)
-                assert 'THEROUTER_OK ' + token in logs, mode + '/' + scenario
-                assert run(adb + ['shell', 'pidof', PACKAGE]).strip()
+                assert 'THEROUTER_OK ' + mode in logs, mode + '/' + scenario
+                assert run(adb + ['shell', 'pidof', PACKAGE]).strip() == pid
                 scenarios.append(scenario)
     finally:
         if installed:

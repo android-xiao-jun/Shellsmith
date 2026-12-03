@@ -18,7 +18,11 @@ pub(crate) const KNOWN_THREATS: &[&str] = &[
     "timeSpoofing",
 ];
 
-pub(crate) fn package_manifest(confidential: bool, rasp: bool) -> String {
+pub(crate) fn package_manifest(
+    confidential: bool,
+    rasp: bool,
+    protected_resources: bool,
+) -> String {
     let mut dependencies = Vec::new();
     let mut target_dependencies = Vec::new();
     let mut plugins = Vec::new();
@@ -56,7 +60,7 @@ pub(crate) fn package_manifest(confidential: bool, rasp: bool) -> String {
                      name: \"ShellsmithRuntime\",\n\
                      dependencies: [\n{target_dependencies}\n                     ],\n\
                      exclude: [{exclude}],\n\
-                     plugins: [{plugins}]\n\
+                     {resources}plugins: [{plugins}]\n\
                  )\n\
              ],\n\
              swiftLanguageModes: [.v5]\n\
@@ -65,12 +69,38 @@ pub(crate) fn package_manifest(confidential: bool, rasp: bool) -> String {
         target_dependencies = indent_items(&target_dependencies, 24),
         exclude = exclude.join(", "),
         plugins = plugins.join(", "),
+        resources = if protected_resources {
+            "resources: [.copy(\"shellsmith-resources\")],\n                     "
+        } else {
+            ""
+        },
     )
 }
 
 pub(crate) fn runtime_source(rasp: bool) -> String {
     if !rasp {
-        return "import Foundation\n\npublic enum ShellsmithRuntime {}\n".to_string();
+        return r#"import Foundation
+
+public enum ShellsmithRuntime {
+    private static let lock = NSLock()
+    private static var remoteRevoked = false
+    static func resourceSignal() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return remoteRevoked ? "authorization_revoked" : "unavailable"
+    }
+    static func revokeProtectedAccess() {
+        lock.lock()
+        remoteRevoked = true
+        lock.unlock()
+    }
+    static func riskSignals() -> [String] { [] }
+    static func riskEvidence(for code: String) -> [String: String] {
+        ["signal": "ios.runtime_unavailable", "source": "runtime_detector", "observed": "unavailable",
+         "confidence": "unknown", "observation_type": "state_sample"]
+    }
+}
+"#.to_string();
     }
     r#"import Dispatch
 import Foundation
@@ -104,6 +134,7 @@ public enum ShellsmithRuntime {
     private static var blockOnCritical = false
     private static var handler: ((ShellsmithThreatEvent) -> Void)?
     private static var events: [String: ShellsmithThreatEvent] = [:]
+    private static var remoteRevoked = false
 
     public static func start(
         bundleIds: [String],
@@ -165,9 +196,41 @@ public enum ShellsmithRuntime {
     public static func shouldRestrictSensitiveOperations() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return events.values.contains { event in
+        return remoteRevoked || events.values.contains { event in
             event.severity == .restrict || event.severity == .critical
         }
+    }
+
+    static func resourceSignal() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        if remoteRevoked { return "authorization_revoked" }
+        guard state == .started else { return "unavailable" }
+        if events["debugger"] != nil { return "debugger" }
+        if events["signature"] != nil || events["runtimeManipulation"] != nil { return "runtime_integrity" }
+        return events.isEmpty ? "clear" : "runtime_signal"
+    }
+
+    static func riskSignals() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return events.keys.sorted()
+    }
+
+    static func revokeProtectedAccess() {
+        lock.lock()
+        remoteRevoked = true
+        lock.unlock()
+    }
+
+    static func riskEvidence(for code: String) -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        // 上游只提供威胁回调，不把未采集的工具名称或命令写成检测事实。
+        var result = ["signal": "ios.freerasp." + code, "source": "freeRASP.SecurityThreatHandler",
+                      "observed": "callback_received", "confidence": "unknown", "observation_type": "sdk_callback"]
+        if let event = events[code] { result["policy_severity"] = event.severity.rawValue }
+        return result
     }
 
     static func receive(_ threat: SecurityThreat) {
@@ -270,7 +333,7 @@ pub(crate) fn protection_source(config: &ShellsmithIosConfig) -> String {
         .map(|value| format!("\"{}\"", swift_escape(value)))
         .unwrap_or_else(|| "nil".to_string());
     let block_critical = rasp.map(|item| item.block_on_critical).unwrap_or(false);
-    let start_body = if config.protection.profile.uses_rasp() {
+    let mut start_body = if config.protection.profile.uses_rasp() {
         format!(
             "ShellsmithRuntime.start(\n            bundleIds: [{bundle_ids}],\n            teamId: \"{team}\",\n            watcherMail: {watcher},\n            isProd: {is_prod},\n            critical: [{critical}],\n            blockOnCritical: {block_critical},\n            onThreat: onThreat\n        )",
             team = swift_escape(&config.project.team_id),
@@ -279,6 +342,13 @@ pub(crate) fn protection_source(config: &ShellsmithIosConfig) -> String {
     } else {
         "_ = onThreat".to_string()
     };
+    if config.protected_resources.is_some() {
+        start_body.push_str(
+            "\nif #available(iOS 14.0, *) { ShellsmithProtectedResources.startRiskEvents() }",
+        );
+    } else {
+        start_body.push_str("\nif let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first { try? FileManager.default.removeItem(at: root.appendingPathComponent(\"shellsmith-risk-v1\", isDirectory: true)) }");
+    }
     format!(
         "import Foundation\n\n\
          public enum ShellsmithProtection {{\n\
@@ -328,12 +398,31 @@ public enum ShellsmithAppAttest {
     public static var isSupported: Bool { DCAppAttestService.shared.isSupported }
 
     public static func keyId() async throws -> String {
-        if let stored = try readKeyId() {
+        try await keyId(account: Bundle.main.bundleIdentifier ?? "app")
+    }
+
+    static func resourceKeyId(appId: String, environment: String) async throws -> String {
+        try await keyId(account: resourceAccount(appId: appId, environment: environment))
+    }
+
+    static func forgetResourceKey(appId: String, environment: String) throws {
+        let status = SecItemDelete(keyQuery(account: resourceAccount(appId: appId, environment: environment)) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw ShellsmithAppAttestError.keychain(status)
+        }
+    }
+
+    private static func resourceAccount(appId: String, environment: String) -> String {
+        "resource-v1:" + appId + ":" + environment
+    }
+
+    private static func keyId(account: String) async throws -> String {
+        if let stored = try readKeyId(account: account) {
             return stored
         }
         let generated = try await generateKey()
-        try saveKeyId(generated)
-        return try readKeyId() ?? generated
+        try saveKeyId(generated, account: account)
+        return try readKeyId(account: account) ?? generated
     }
 
     public static func generateKey() async throws -> String {
@@ -418,14 +507,18 @@ public enum ShellsmithAppAttest {
         }
     }
 
-    private static func readKeyId() throws -> String? {
-        let query: [String: Any] = [
+    private static func keyQuery(account: String) -> [String: Any] {
+        [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: Bundle.main.bundleIdentifier ?? "app",
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
+            kSecAttrAccount as String: account
         ]
+    }
+
+    private static func readKeyId(account: String) throws -> String? {
+        var query = keyQuery(account: account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
@@ -435,14 +528,10 @@ public enum ShellsmithAppAttest {
         return String(data: data, encoding: .utf8)
     }
 
-    private static func saveKeyId(_ keyId: String) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: Bundle.main.bundleIdentifier ?? "app",
-            kSecValueData as String: Data(keyId.utf8),
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        ]
+    private static func saveKeyId(_ keyId: String, account: String) throws {
+        var query = keyQuery(account: account)
+        query[kSecValueData as String] = Data(keyId.utf8)
+        query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let status = SecItemAdd(query as CFDictionary, nil)
         guard status == errSecSuccess || status == errSecDuplicateItem else {
             throw ShellsmithAppAttestError.keychain(status)
@@ -503,7 +592,7 @@ mod tests {
 
     #[test]
     fn package_versions_are_exact_and_equal() {
-        let manifest = package_manifest(true, true);
+        let manifest = package_manifest(true, true, false);
         assert!(manifest.contains("exact: \"0.5.2\""));
         assert!(manifest.contains(".package(path: \"../Dependencies/Free-RASP-iOS\")"));
         assert!(!manifest.contains("github.com/talsec"));
@@ -516,21 +605,27 @@ mod tests {
             return;
         }
         let temp = tempfile::tempdir().unwrap();
-        fs::write(
-            temp.path().join("Package.swift"),
-            package_manifest(true, true),
-        )
-        .unwrap();
-        let output = Command::new("swift")
-            .args(["package", "dump-package"])
-            .current_dir(temp.path())
-            .output()
+        for resources in [false, true] {
+            fs::write(
+                temp.path().join("Package.swift"),
+                package_manifest(true, true, resources),
+            )
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+            let output = Command::new("swift")
+                .args(["package", "dump-package"])
+                .current_dir(temp.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).contains("shellsmith-resources"),
+                resources
+            );
+        }
     }
 
     #[test]
@@ -565,6 +660,7 @@ mod tests {
     #[test]
     fn protection_source_passes_opt_in_blocking_flag() {
         let config = ShellsmithIosConfig {
+            protected_resources: None,
             project: IosProjectConfig {
                 path: PathBuf::from("App.xcodeproj"),
                 scheme: "App".into(),
@@ -625,11 +721,73 @@ mod tests {
     }
 
     #[test]
+    fn 未开启_rasp_的资源工程仍可编译风险与撤销入口() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let sdk = Command::new("xcrun")
+            .args(["--sdk", "iphoneos", "--show-sdk-path"])
+            .output()
+            .unwrap();
+        if !sdk.status.success() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        for (name, source) in [
+            ("Runtime.swift", runtime_source(false)),
+            ("Attest.swift", app_attest_source(true)),
+            ("Risk.swift", include_str!("RiskEvent.swift").to_string()),
+            (
+                "Authorization.swift",
+                include_str!("ProtectedResourceAuthorization.swift").to_string(),
+            ),
+            (
+                "Reader.swift",
+                include_str!("ProtectedResourceReader.swift").to_string(),
+            ),
+            (
+                "Clock.swift",
+                include_str!("ProtectedResourceClock.swift").to_string(),
+            ),
+            (
+                "Bundle.swift",
+                "import Foundation\nextension Bundle { static var module: Bundle { .main } }"
+                    .to_string(),
+            ),
+        ] {
+            let path = temp.path().join(name);
+            fs::write(&path, source).unwrap();
+            files.push(path);
+        }
+        let output = Command::new("xcrun")
+            .args([
+                "swiftc",
+                "-typecheck",
+                "-swift-version",
+                "5",
+                "-target",
+                "arm64-apple-ios14.0",
+                "-sdk",
+            ])
+            .arg(String::from_utf8_lossy(&sdk.stdout).trim())
+            .args(files)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn objc_bootstrap_is_exported_by_swift_module_on_macos() {
         if !cfg!(target_os = "macos") || Command::new("swift").arg("--version").output().is_err() {
             return;
         }
         let config = ShellsmithIosConfig {
+            protected_resources: None,
             project: IosProjectConfig {
                 path: PathBuf::from("App.xcodeproj"),
                 scheme: "App".into(),

@@ -1,9 +1,10 @@
 <div align="center">
-  <img src="docs/assets/brand/shellsmith-icon.png" width="96" alt="Shellsmith logo">
+  <img src="apps/shield-gui/public/shellsmith-icon.png" width="96" alt="Shellsmith logo">
   <h1>Shellsmith</h1>
   <p><strong>Android 与 iOS 应用加固工具</strong></p>
   <p>离线 / 在线双密钥 · Android 与 iOS 加固 · 签名一体化</p>
   <p>简体中文 | <a href="README.en.md">English</a></p>
+  <p><a href="https://github.com/android-xiao-jun/Shellsmith">GitHub 仓库</a> · <a href="docs/README.md">文档</a> · <a href="https://github.com/android-xiao-jun/Shellsmith/releases/latest">下载</a></p>
   <p>
     <a href="https://github.com/android-xiao-jun/Shellsmith/releases/latest"><img src="https://img.shields.io/github/v/release/android-xiao-jun/Shellsmith?style=flat-square&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=6366f1" alt="最新版本"></a>
     <a href="https://github.com/android-xiao-jun/Shellsmith/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/android-xiao-jun/Shellsmith/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
@@ -46,7 +47,7 @@ Android 侧提供 APK/AAB 的 DEX 加密、证书绑定、PVM2 方法虚拟化�
 
 ### 下载
 
-从 [GitHub Releases](https://github.com/kairowan/Shellsmith/releases/latest) 下载正式桌面安装包：
+从 [GitHub Releases](https://github.com/android-xiao-jun/Shellsmith/releases/latest) 下载正式桌面安装包：
 
 | 平台 | 安装包 |
 |---|---|
@@ -75,13 +76,13 @@ Android 侧提供 APK/AAB 的 DEX 加密、证书绑定、PVM2 方法虚拟化�
 
 ### Android SO 加固
 
-在 **加固** 页面选择已签名 APK，将保护级别设为 **严格代码保护（需 PVM2）**，使用内置 PVM2 Packer 并填写自有业务类前缀或关键方法清单。需要 Java 17+。加固时会加密符合条件的业务 `.so` 函数区域，由壳在运行时解密加载。若同名库的任一 ABI 缺少可安全处理的函数符号或含有不兼容的重定位，该库会整体跳过。加固后查看日志中的加密和跳过统计，并在目标设备验证 JNI 与业务功能。
+在 **加固** 页面选择已签名 APK，将保护级别设为 **严格代码保护（需 PVM2）**，使用内置 Packer 并填写自有业务类前缀或关键方法清单。需要 Java 17+。符合条件的业务 `.so` 会执行 PSO4 函数区域加密，运行时校验后解密加载；同名库按全部 ABI 一起保护或跳过。
 
-处理 AAB 时，在 **AAB · Google Play** 中选择 **严格保护（PVM2 + PAS2 + PSO2）**。多模块 AAB 的 Native 库必须满足模块保护校验才能生成产物。[使用指南](docs/usage.md#基础用法)
+处理 AAB 时，在 **AAB · Google Play** 中选择 **严格保护** 档。多模块 Native 库必须满足覆盖检查才能出包。完整 GUI/CLI 步骤、`--native-so-force-include`、跳过原因、逐库报告、明文缓存及 Native VMP 区别见 **[SO 加固指南](docs/native-so.md)**。
 
-APK 重打包会保留原有 `android:extractNativeLibs` 设置。显式设为 `false` 时，包内 `.so` 保持不压缩并按 16 KB 对齐。目标设备所需的 ELF 段对齐仍取决于各库的构建产物。[Native 库打包说明](docs/design/native-library-packaging.md)
+APK 重打包会保留原有 `android:extractNativeLibs` 设置。显式设为 `false` 时，包内 `.so` 保持不压缩并按 16 KB 对齐。目标设备所需的 ELF 段对齐仍取决于各库的构建产物。[Native 库打包说明](docs/design/internals.md#native-打包与任务别名)
 
-**独立 SO 和 Android 工程 `jniLibs` 目录的加固入口仍在开发中**，1.11.0 发布包尚未提供。
+当前入口处理 APK/AAB 内的库，没有直接导入独立 SO 或 `jniLibs` 目录的加固入口。有业务源码时，可先按 [Native VMP SDK](native-vmp/README.md) 编译，再叠加 PSO4。
 
 ### iOS 加固流程
 
@@ -108,7 +109,7 @@ xattr -rd com.apple.quarantine /Applications/Shellsmith.app
 
 ### CLI 与 MCP
 
-下载对应平台的 `Shellsmith-cli-<version>-<platform>` 包，支持 macOS Universal、Linux x86_64 和 Windows x86_64。解压后，`bin/` 内的 `shield` 可直接用于命令行，`shellsmith-mcp` 会自动查找同目录的 `shield`。Windows 下两个程序均带 `.exe` 后缀。[下载 CLI 与 MCP](https://github.com/kairowan/Shellsmith/releases/latest)
+下载对应平台的 `Shellsmith-cli-<version>-<platform>` 包，支持 macOS Universal、Linux x86_64 和 Windows x86_64。解压后，`bin/` 内的 `shield` 可直接用于命令行，`shellsmith-mcp` 会自动查找同目录的 `shield`。Windows 下两个程序均带 `.exe` 后缀。[下载 CLI 与 MCP](https://github.com/android-xiao-jun/Shellsmith/releases/latest)
 
 在支持 stdio MCP 的客户端中，将下面的路径替换为本机的绝对路径。允许目录应覆盖任务的输入和输出。
 
@@ -142,7 +143,7 @@ xattr -rd com.apple.quarantine /Applications/Shellsmith.app
 | Android 5.0 及以上 | API 21+，支持 `armeabi-v7a`、`arm64-v8a`、`x86`、`x86_64`；不要求每个 APK 都包含四种架构 |
 | Android 4.4 工控兼容 | API 19+；只接受无 Native 库或 Native 库仅含 `armeabi-v7a` 的 APK；真机验证范围为 Android 4.4.2、`armeabi-v7a`/NEON 工控设备 |
 | iOS 源码工程 | iOS 13+；SwiftUI/UIKit 应用 target；Archive、导出与签名仅支持安装完整 Xcode 的 macOS |
-| 在线密钥（BYOS） | 仅 Android APK；`device_approval` 要求 `minSdk 24+`，`play_integrity` 要求 `minSdk 29+`；需要可用的自建 HTTPS 服务和网络；AAB、iOS、Android 4.4 兼容模式不支持 |
+| 在线密钥（BYOS） | Android APK：设备批准要求 `minSdk 24+`，Play Integrity 要求 `minSdk 29+`；AAB：仅显式资源清单配合设备批准，base DEX 同时在线取钥；iOS：iOS 14+、App Attest 可用设备上的显式资源授权；均需自建 HTTPS 服务；Android 4.4 兼容模式不支持 |
 
 ### 不支持与不会做的事
 
@@ -152,7 +153,7 @@ xattr -rd com.apple.quarantine /Applications/Shellsmith.app
 - 不会为缺失架构生成业务库。
 - GUI 一次处理一个 APK 或 AAB，暂不提供批量队列。
 - Swift Confidential 仅处理 Swift 源码；Objective-C 工程可接入 RASP，但不做字符串保护，请勿提供 `confidential.yml`。
-- 在线密钥（BYOS）只支持 Android APK；没有自建 HTTPS 服务和可用网络时，BYOS 产物无法启动，也不会回退到离线加载。
+- BYOS 不回退到离线密钥；Android DEXB 取钥失败不能启动业务，显式资源授权失败不能读取对应资源。
 
 ### 需要自行验证
 
@@ -197,23 +198,26 @@ BYOS（Bring Your Own Server）把产物 IKM 从 APK 中移出，适合需要自
 2. 在 Shellsmith 的“密钥交付 → 新增服务”中填写 HTTPS 基础地址、构建 API key、授权方式和最终证书 SHA-256。
 3. 测试连接，点击“保存并使用”，再加固并签名 APK。每个产物注册后获得新的 `token_id`。
 4. 设备模式首次启动会被拒绝，管理员批准设备后重新启动；Play 模式使用 Play 测试轨道 APK 验证。
-5. 撤销设备或产物后，后续取钥失败；已经进入进程的 IKM 和明文代码无法远程收回。
+5. 撤销设备或产物后，后续取钥失败；支持风险 v2 的客户端收到有效撤销回执后，还会阻断本进程后续受保护访问。已经交给业务的明文和任意已加载代码无法远程收回。
 
 桌面端会在重启后恢复上次选择的服务或本地离线模式。服务资料和构建 API key 在本地加密保存，编辑时可留空沿用已保存的 key。被加固的 APK 每次启动仍按服务端策略取钥。
+
+以上流程用于 Android APK。APK/AAB 的显式资源清单和 iOS App Attest 资源授权使用各自的[资源接口与接入步骤](docs/design/protected-resource-protocol.md)，不能直接套用 APK 的授权方式。业务登录持钥证明是[应用与后端主动接入的 API](docs/design/business-authorization-integration.md#安装持钥证明)，不会自动替业务接口增加鉴权。
 
 ### 安全边界
 
 - BYOS 让 APK 本身不含 IKM，降低仅凭 APK 离线恢复业务密钥的风险；它不等于 DRM，不能阻止已授权进程的内存提取、Hook 或二次打包分析。
 - 服务端是信任根。服务端、KMS 或 HSM 被攻破后，攻击者可以解封 IKM；必须按服务端文档保护数据库、主密钥、KMS/HSM 权限和备份。
-- 每次启动仍需取钥，DEX 缓存启动也不例外；没有网络或服务端不可用时不会回退到离线加载。撤销只影响后续取钥。
+- Android DEXB 每次启动仍需取钥，DEX 缓存启动也不例外；没有网络或服务端不可用时不会回退到离线加载。资源组授权最长缓存 60 秒；风险 v2 的撤销回执不能收回已经返回的业务数据。
 - 构建 API key 只用于加固注册，不进入 APK，也不具备运行时授权能力。
-- AAB、iOS 和 Android 4.4 兼容模式不支持 BYOS。
+- AAB 的 BYOS 仅随显式资源清单启用，使用设备批准；iOS 仅对显式资源提供 App Attest 授权。Android 4.4 兼容模式不支持 BYOS。
 
-BYOS 由使用者自行部署。仓库记录了独立的 Go/PostgreSQL 服务端参考实现，包含设备批准、Play Integrity、防重放、审计、主密钥轮换和 `migrate-backend`，支持本机 `local_aead`、AWS KMS、GCP KMS（含 Cloud HSM）和 PKCS#11 HSM。管理操作通过服务端 CLI 完成。
+BYOS 服务由使用方独立实现和运维。本仓库维护取钥、风险事件和业务资源协议，服务端部署与密钥后端的操作说明由对应服务项目维护。
 
 - [BYOS HTTPS 密钥服务接入协议](docs/design/byos-key-server.md)
-- [服务端参考实现与部署](docs/design/byos-key-server-reference.md)
-- [BYOS 本地验证与排障记录](docs/process/byos-local-validation.md)
+- [BYOS 风险事件与撤销验证](docs/design/byos-risk-events-v2.md)
+- [Android/iOS 显式业务资源授权](docs/design/protected-resource-protocol.md)
+- [业务登录安装持钥证明](docs/design/business-authorization-integration.md#安装持钥证明)
 - [技术内参中的 DEXB 边界](docs/design/internals.md)
 
 ## 工作原理与安全边界
@@ -268,8 +272,8 @@ iOS balanced/strict 会让目标应用直接集成 freeRASP；其 `watcherMail`�
 
 ## 反馈与交流
 
-- 使用问题请先阅读[反馈指南](docs/process/support.md)，再提交 [GitHub Issue](https://github.com/kairowan/Shellsmith/issues)；也可直接在设置页的“问题反馈”区块提交。
-- 功能建议可在设置页的“问题反馈”中选择“需求建议”提交，也可使用[需求表单](https://github.com/kairowan/Shellsmith/issues/new?template=feature_request.yml)；已有相同需求可在原 issue 点赞。
+- 使用问题请先阅读[反馈指南](docs/ops/troubleshooting.md#问题反馈)，再提交 [GitHub Issue](https://github.com/android-xiao-jun/Shellsmith/issues)；也可直接在设置页的“问题反馈”区块提交。
+- 功能建议可在设置页的“问题反馈”中选择“需求建议”提交，也可使用[需求表单](https://github.com/android-xiao-jun/Shellsmith/issues/new?template=feature_request.yml)；已有相同需求可在原 issue 点赞。
 - 安全漏洞请按 [SECURITY.md](SECURITY.md) 私下报告，不公开可利用细节、业务 APK、证书或密码。
 
 ## 文档与开发
@@ -280,15 +284,13 @@ iOS balanced/strict 会让目标应用直接集成 freeRASP；其 `watcherMail`�
 | 渠道包写入、V2/V3 约束与 Android 接入 | [渠道包设计](docs/design/channel-packaging.md) |
 | MCP Server、Agent 集成与工具清单 | [MCP Server](docs/mcp.md) |
 | 安装与运行问题 | [本地排障](docs/ops/troubleshooting.md) |
-| 从源码编译 | [构建指南](docs/ops/build.md)、[环境要求](docs/ops/environment.md) |
+| 从源码编译 | [构建指南](docs/ops/build.md)、[环境要求](docs/ops/build.md#开发环境) |
 | 模块结构、原理与设计 | [文档导航](docs/README.md) |
 | iOS 接入、配置与安全边界 | [iOS 加固实现](docs/design/ios-hardening.md) |
 | BYOS 接入协议、错误码与测试向量 | [BYOS HTTPS 密钥服务](docs/design/byos-key-server.md) |
-| BYOS 服务端部署、KMS/HSM 与运维 | [服务端参考实现](docs/design/byos-key-server-reference.md) |
-| BYOS 本地验证与真实设备排障 | [本地验证记录](docs/process/byos-local-validation.md) |
-| 后续规划 | [路线图](docs/process/roadmap.md) |
+| BYOS 授权与风险撤销 | [协议与验证边界](docs/design/byos-risk-events-v2.md) |
 
-`apps/shield-gui` 是由 Tauri 承载的桌面前端，提供加固、签名、证书和设置界面。`tools/stats-worker` 提供维护统计、错误报告和用户反馈的 JSON 接口。参见[桌面架构](docs/design/gui.md)和[项目维护统计](docs/ops/project-statistics.md)。
+`apps/shield-gui` 是由 Tauri 承载的桌面前端，提供加固、签名、证书和设置界面。`tools/stats-worker` 提供维护统计、错误报告和用户反馈的 JSON 接口。参见[桌面架构](docs/design/internals.md#模块与桌面接线)和[项目维护统计](docs/ops/telemetry.md#维护统计)。
 
 `make release` / `scripts/release-cli.sh` 生成的本地 CLI 包包含 `shield` 和 `shellsmith-mcp`。构建顺序为先 `make build-stub`，再 `make build-cli` 或 `make build-gui`。完整依赖与平台步骤见构建指南。
 

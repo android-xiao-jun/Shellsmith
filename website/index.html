@@ -1,0 +1,73 @@
+<main id="main">
+  <section class="hero" aria-labelledby="hero-title">
+    <div class="hero-intro wrap">
+      <p class="hero-kicker">为 Android 与 iOS 开发者打造</p>
+      <h1 id="hero-title">应用的保护，<span class="title-second">由你掌握。</span></h1>
+      <p class="hero-copy">在本机完成应用加固、签名和验证。<br>从桌面操作到自动化，让保护自然融入开发流程。</p>
+      <div class="actions"><a class="button button-primary" href="#download"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg>下载 Shellsmith</a><a class="button button-secondary" href="{{BASE}}docs/">阅读文档</a></div>
+      <p class="hero-meta">开源桌面工具，支持 Windows、macOS 与 Linux</p>
+    </div>
+    <figure class="product-stage">
+      <div class="window-shell">
+        <div class="window-title"><span class="window-name"><img src="{{BASE}}assets/brand.png" alt="" width="21" height="21">Shellsmith</span><span class="window-tools" aria-hidden="true"><i></i><i></i><i></i></span></div>
+        <img class="product-image product-light" src="{{BASE}}assets/product-light.png" width="1770" height="1185" alt="Shellsmith 真实桌面界面，浅色模式下的 Android APK 加固空状态，包含加固、签名和证书导航。">
+        <img class="product-image product-dark" src="{{BASE}}assets/product-dark.png" width="1770" height="1185" alt="Shellsmith 真实桌面界面，深色模式下的 Android APK 加固空状态，包含加固、签名和证书导航。">
+      </div>
+      <figcaption class="product-caption"><span>现有软件空状态截图，玻璃外框为网页效果</span><span>应用与签名资料由你在本机管理</span></figcaption>
+    </figure>
+  </section>
+  <section class="capabilities wrap" id="capabilities" aria-labelledby="cap-title">
+    <div class="section-intro"><h2 id="cap-title">保护路径，<br>按你的应用选择。</h2><p>从 Android 安装包到 iOS 源码工程，<br>选择合适的入口，清楚每一步的保护范围。</p></div>
+    <div class="tabs" role="tablist" aria-label="保护路径">
+      <button type="button" id="tab-android" role="tab" aria-selected="true" aria-controls="panel-android" tabindex="0">Android</button>
+      <button type="button" id="tab-native-so" role="tab" aria-selected="false" aria-controls="panel-native-so" tabindex="-1">SO 加固</button>
+      <button type="button" id="tab-ios" role="tab" aria-selected="false" aria-controls="panel-ios" tabindex="-1">iOS</button>
+      <button type="button" id="tab-sign" role="tab" aria-selected="false" aria-controls="panel-sign" tabindex="-1">签名与验证</button>
+    </div>
+    <div class="tabpanel" id="panel-android" role="tabpanel" aria-labelledby="tab-android" tabindex="0">
+      <div class="tab-copy"><h3>从安装包开始，<br>把保护带入交付。</h3><p>处理 APK 与 AAB，按配置接入代码保护与运行时能力，再完成签名和报告核对。</p><ul class="feature-list"><li>DEX 加密</li><li>PVM2 方法虚拟化</li><li>符合条件的 Native SO 保护</li></ul><a class="text-link" href="{{BASE}}docs/usage/">查看 Android 使用文档</a></div>
+      <div class="path-visual" aria-label="Android 保护流程示意"><div class="file-pair"><div class="file-tile">.apk</div><div class="file-tile">.aab</div></div><div class="path-line" aria-hidden="true"></div><div class="protection-layer"><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M20 4c-4 4-9 5-13 6v11c0 8 7 13 13 16 6-3 13-8 13-16V10c-4-1-9-2-13-6Z"/><path d="m14 20 4 4 8-9"/></svg><span>代码保护与运行时接入</span></div><p class="visual-caption">保护流程示意，具体覆盖以最终报告为准</p></div>
+    </div>
+    <div class="tabpanel" id="panel-native-so" role="tabpanel" aria-labelledby="tab-native-so" tabindex="0" hidden>
+      <div class="tab-copy"><h3>为业务 Native 库，<br>增加一层代码保护。</h3><p>严格模式对 APK/AAB 内符合条件的 SO 函数区域进行 PSO4 加密，运行时校验密文并解密加载，逐库记录保护结果与跳过原因。</p><ul class="feature-list"><li>函数区域加密</li><li>密文完整性校验</li><li>四 ABI 与逐库报告</li></ul><a class="text-link" href="{{BASE}}docs/native-so/">阅读 SO 加固指南</a></div>
+      <div class="path-visual" aria-label="SO 保护流程示意"><div class="file-pair"><div class="file-tile">.so</div><div class="file-tile">PSO4</div></div><div class="path-line" aria-hidden="true"></div><div class="protection-layer"><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M20 4c-4 4-9 5-13 6v11c0 8 7 13 13 16 6-3 13-8 13-16V10c-4-1-9-2-13-6Z"/><path d="m14 20 4 4 8-9"/></svg><span>校验、解密与加载</span></div><p class="visual-caption">随 APK/AAB 严格保护执行，实际范围以报告为准</p></div>
+    </div>
+    <div class="tabpanel" id="panel-ios" role="tabpanel" aria-labelledby="tab-ios" tabindex="0" hidden>
+      <div class="tab-copy"><h3>从源码工程接入，<br>保留自己的构建节奏。</h3><p>在独立工程副本中接入 Swift Confidential 与 freeRASP，再执行 Archive 和导出。需要 macOS 与完整 Xcode。</p><ul class="feature-list"><li>独立工程副本</li><li>保护组件接入</li><li>Archive 与导出</li></ul><a class="text-link" href="{{BASE}}docs/design/ios-hardening/">查看 iOS 接入文档</a></div>
+      <div class="path-visual" aria-label="iOS 保护流程示意"><div class="file-pair"><div class="file-tile">Xcode 工程</div></div><div class="path-line" aria-hidden="true"></div><div class="protection-layer"><span>独立副本中接入保护</span></div><div class="ios-steps"><span>Archive</span><span>导出与验证</span></div><p class="visual-caption">需要源码工程、macOS 与完整 Xcode</p></div>
+    </div>
+    <div class="tabpanel" id="panel-sign" role="tabpanel" aria-labelledby="tab-sign" tabindex="0" hidden>
+      <div class="tab-copy"><h3>把签名资料留在手边，<br>把交付结果看清楚。</h3><p>在桌面工具中管理证书和签名资料，将加固后的产物接入签名流程，并核对最终保护报告。</p><ul class="feature-list"><li>本机证书管理</li><li>签名流程</li><li>保护报告</li></ul><a class="text-link" href="{{BASE}}docs/usage/">查看签名与验证文档</a></div>
+      <div class="path-visual" aria-label="签名与验证流程示意"><div class="sign-stamp"><svg viewBox="0 0 48 48" aria-hidden="true"><rect x="9" y="5" width="28" height="36" rx="5"/><path d="M17 14h12M17 21h10m-10 9 5 5 10-11"/></svg></div><div class="protection-layer"><span>签名产物</span><span aria-hidden="true">/</span><span>保护报告</span></div><p class="visual-caption">按实际配置与报告核对保护结果</p></div>
+    </div>
+    <div class="scope-note"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v1"/></svg><p>保护范围取决于应用、配置与最终报告。默认使用离线密钥，也可按需接入自建 HTTPS BYOS 密钥服务。</p></div>
+  </section>
+  <section class="workflow" id="workflow" aria-labelledby="flow-title">
+    <div class="wrap"><div class="workflow-heading"><h2 id="flow-title">先在桌面确认，<br>再让工作流接手。</h2><p>同一个应用保护目标，可以从直观的桌面入口开始，<br>再通过 CLI 与 MCP 接入日常开发工具。</p></div>
+      <div class="flow-line">
+        <article class="flow-step"><div class="flow-symbol"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="5" width="26" height="18" rx="3"/><path d="M12 27h8m-4-4v4M8 10h16"/></svg></div><h3>桌面操作</h3><p>选择应用、调整保护选项，在熟悉的界面里完成首次配置。</p></article>
+        <article class="flow-step"><div class="flow-symbol"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="5" width="26" height="23" rx="4"/><path d="m9 13 5 4-5 4m9 0h6"/></svg></div><h3>CLI 自动化</h3><p>把明确的加固与签名步骤，放进脚本和构建流水线。</p></article>
+        <article class="flow-step"><div class="flow-symbol"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="m5 18 12-12a4 4 0 0 1 6 6L11 24m0-12 12 12m-7-17 10 10M4 23l5 5m-2-2-3 3"/></svg></div><h3>MCP 工具接入</h3><p>让支持 MCP 的开发工具调用保护能力，衔接你的开发流程。</p></article>
+      </div><div class="workflow-footer"><a class="text-link" href="{{BASE}}docs/">了解桌面、CLI 与 MCP 的使用方式</a></div>
+    </div>
+  </section>
+  <section class="questions wrap" aria-labelledby="faq-title">
+    <div class="questions-intro"><h2 id="faq-title">开始前，<br>先把边界说清楚。</h2><p>保护能力与使用条件同样重要。<br>把配置和验证留在自己的掌控中。</p></div>
+    <div class="faq">
+      <details><summary>可以直接加固单个 SO 文件吗？</summary><p>当前通过 APK/AAB 严格保护处理其中的业务 SO，没有直接导入单个 SO 或 jniLibs 目录的独立入口。有业务源码时，也可先接入 Native VMP SDK，再叠加 PSO4。配置、跳过原因和报告查看见<a href="{{BASE}}docs/native-so/">SO 加固指南</a>。</p></details>
+      <details><summary>iOS 需要准备什么？</summary><p>需要应用的源码工程、macOS 和完整 Xcode。Shellsmith 在独立工程副本中接入 Swift Confidential 与 freeRASP，再 Archive 和导出，不是直接处理一个现成的 IPA。</p></details>
+      <details><summary>离线密钥与 BYOS 如何选择？</summary><p>默认离线密钥便于本机使用，但包内离线密钥不提供静态机密性。需要包外密钥服务时，可以接入自建 HTTPS BYOS。请按自己的应用与分发场景阅读<a href="{{BASE}}docs/design/byos-key-server/">密钥服务文档</a>。</p></details>
+      <details><summary>怎样确认实际保护范围？</summary><p>按应用配置执行后，核对最终保护报告与签名产物，并在目标设备上验证兼容性。加固用于提高分析与篡改成本，不承诺应用无法被逆向。</p></details>
+    </div>
+  </section>
+  <section class="download-area wrap" id="download" aria-labelledby="download-title">
+    <div class="download-box"><div class="download-top"><h2 id="download-title">让保护融入<br>下一次构建。</h2><img class="download-logo" src="{{BASE}}assets/brand.png" alt="Shellsmith 标志" width="92" height="92"></div>
+      <div class="download-bottom"><div class="download-copy"><p class="release-label">正式版 {{VERSION}}</p><p>选择你的桌面平台。<br>应用加固、签名与验证，从本机开始。</p><a class="text-link" href="{{BASE}}docs/">先阅读安装与使用文档</a></div>
+      <div><div class="download-options">
+        <a class="os-link" href="{{DOWNLOAD_MAC}}" aria-label="下载 macOS 通用架构 DMG 安装包"><span class="os-name">macOS<small>通用架构</small></span><span class="download-format">下载 .dmg<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/></svg></span></a>
+        <a class="os-link" href="{{DOWNLOAD_WINDOWS}}" aria-label="下载 Windows x64 EXE 安装包"><span class="os-name">Windows<small>x64 安装程序</small></span><span class="download-format">下载 .exe<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/></svg></span></a>
+        <a class="os-link" href="{{DOWNLOAD_LINUX}}" aria-label="下载 Linux amd64 AppImage 安装包"><span class="os-name">Linux<small>amd64</small></span><span class="download-format">AppImage<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/></svg></span></a>
+      </div><a class="other-packages" href="https://github.com/kairowan/Shellsmith/releases/latest">查看 .deb、CLI 与全部发布文件</a></div></div>
+    </div>
+  </section>
+</main>

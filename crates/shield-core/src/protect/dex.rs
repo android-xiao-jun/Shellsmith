@@ -5,6 +5,37 @@ use std::path::Path;
 use crate::protect::cache_identity::{self, CacheIdentity};
 use crate::utils::{human_size, print_success};
 
+pub(crate) fn prepare_therouter_scan(java: &Path, packer: &Path, apk_dir: &Path) -> Result<bool> {
+    let registry = crate::dex_packer::route_scanner::scan_therouter_registry(apk_dir)?;
+    if registry.is_empty() || registry.asm_registered || registry.holder.is_some() {
+        return Ok(false);
+    }
+    let output = crate::utils::no_window_command(java)
+        .arg("-jar")
+        .arg(packer)
+        .arg("therouter-scan-transform")
+        .arg("--dex-dir")
+        .arg(apk_dir)
+        .output()
+        .context("启动 TheRouter 扫描兼容转换失败")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "TheRouter 扫描兼容转换失败：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let count: usize = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .strip_prefix("THEROUTER_SCAN_REWRITTEN=")
+        .context("TheRouter 转换缺少计数")?
+        .parse()?;
+    if count > 0 {
+        print_success(&format!(
+            "TheRouter 原扫描链路已接管 {count} 处类名枚举，保留宿主注册逻辑"
+        ));
+    }
+    Ok(count > 0)
+}
+
 pub(crate) fn process_dex(
     apk_dir: &Path,
     signature: &str,
@@ -12,6 +43,7 @@ pub(crate) fn process_dex(
     compression_layers: u8,
     byos: Option<(&str, &str)>,
     protect_route_assets: bool,
+    therouter_source_scan: bool,
 ) -> Result<CacheIdentity> {
     let mut dex_files = Vec::new();
     for entry in fs::read_dir(apk_dir)? {
@@ -44,6 +76,11 @@ pub(crate) fn process_dex(
 
     let assets_dir = apk_dir.join("assets");
     fs::create_dir_all(&assets_dir)?;
+    let runtime_output = apk_dir.join(crate::dex_packer::RUNTIME_SIDECAR_PATH);
+    anyhow::ensure!(
+        !runtime_output.exists() && !runtime_output.is_symlink(),
+        "原 APK 已占用运行时载荷路径"
+    );
     let route_key = protect_route_assets
         .then(|| crate::dex_packer::crypto::derive_route_assets_key(ikm, signature.as_bytes()));
     let arouter_rtap = assets_dir.join("arouter_routes.rtap");
@@ -72,10 +109,10 @@ pub(crate) fn process_dex(
         ));
     }
     let therouter = crate::dex_packer::route_scanner::scan_therouter_registry(&dex_dir)?;
-    if !therouter.is_empty() && therouter.asm_registered {
+    if !therouter.is_empty() && (therouter.asm_registered || therouter_source_scan) {
         let _ = fs::remove_file(&router_rtap);
         let _ = fs::remove_file(&router_txt);
-        print_success("TheRouter 已启用编译期注册，保留原注册链路，无需运行时索引");
+        print_success("TheRouter 注册链路已确认，无需运行时索引");
     } else if !therouter.is_empty() {
         let holder = therouter
             .holder
@@ -119,6 +156,33 @@ pub(crate) fn process_dex(
 
     let bin_size = fs::metadata(&tmp_bin)?.len();
     print_success(&format!("DEX打包完成: {}", human_size(bin_size)));
+
+    let runtime_input = dex_dir.join(crate::dex_packer::XOP_PVM2_SIDECAR_NAME);
+    if runtime_input.is_file() {
+        let temporary = apk_dir.parent().unwrap().join("runtime.bin.tmp");
+        crate::dex_packer::pack_runtime_sidecar(
+            &runtime_input,
+            &temporary,
+            ikm,
+            signature,
+            byos,
+            compression_layers,
+        )?;
+        // ponytail: 大于 16 MiB 的运行时仍走原容器；避免缓存命中新增无界分配。
+        if fs::metadata(&temporary)?.len() <= 16 * 1024 * 1024 - 8 {
+            let payload = fs::read(&temporary)?;
+            let mut framed = b"MSHD".to_vec();
+            framed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            framed.extend_from_slice(&payload);
+            fs::create_dir_all(runtime_output.parent().unwrap())?;
+            fs::write(&runtime_output, framed)?;
+            print_success(&format!(
+                "缓存运行时载荷: {}",
+                human_size(fs::metadata(runtime_output)?.len())
+            ));
+        }
+        fs::remove_file(temporary)?;
+    }
 
     Ok(cache_identity)
 }

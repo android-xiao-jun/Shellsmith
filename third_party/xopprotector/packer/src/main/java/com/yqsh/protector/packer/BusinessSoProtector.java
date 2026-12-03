@@ -2,6 +2,7 @@ package com.yqsh.protector.packer;
 
 import com.yqsh.protector.packer.elf.ReadElf;
 import com.yqsh.protector.packer.util.CryptoUtils;
+import dev.mocika.shield.loader.ElfMemoryLayout;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -18,8 +19,9 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Business-SO hardening: RC4-encrypt {@code .text} in place and emit
- * an AES-GCM wrapped key table ({@code sokeys.bin}) for runtime dlopen decrypt.
+ * Business-SO hardening: protect ELF function regions in place (PSO4 derives a
+ * per-region ChaCha20 subkey with HKDF-SHA256) and emit an AES-GCM wrapped,
+ * ciphertext-authenticated key table for runtime in-memory decrypt.
  * <p>
  * Selection is <strong>APK-agnostic</strong> (no customer package names):
  * shell libs, SOs with text relocs, and (in {@link Mode#SAFE}) industry-known
@@ -176,6 +178,7 @@ public final class BusinessSoProtector {
     public static final class Entry {
         public final String name;
         public final byte[] key;
+        public final List<byte[]> ciphertextHashes = new ArrayList<>();
 
         public Entry(String name, byte[] key) {
             this.name = name;
@@ -213,6 +216,21 @@ public final class BusinessSoProtector {
         public boolean functionGranular;
         /** 输出逐库输入/输出摘要前，必须对落盘密文做完整还原核验。 */
         public boolean recordEvidence;
+        /** 显式内存候选要求库名可被系统链接器按 SONAME 复用。 */
+        public boolean memoryNative;
+        /**
+         * 强制纳入保护的库名；覆盖行业/运行时前缀、路径敏感和单文件/总预算跳过，
+         * 但不覆盖显式 exclude、重定位和缺少函数符号等硬性失败条件。
+         */
+        public java.util.Set<String> forceIncludeBasenames = new java.util.LinkedHashSet<>();
+    }
+
+    private static boolean isForcedBasename(String name, java.util.Set<String> forced) {
+        if (forced == null || forced.isEmpty() || name == null) return false;
+        for (String candidate : forced) {
+            if (name.equals(normalizeSoBasename(candidate))) return true;
+        }
+        return false;
     }
 
     /** Normalize user input to {@code libfoo.so} (accepts {@code foo}, {@code libfoo}, {@code libfoo.so}). */
@@ -304,12 +322,14 @@ public final class BusinessSoProtector {
 
     private static final class BasenameGroup {
         final String name;
+        final boolean forced;
         final List<Candidate> files = new ArrayList<>();
         long totalDelta;
         long maxFileBytes;
 
-        BasenameGroup(String name) {
+        BasenameGroup(String name, boolean forced) {
             this.name = name;
+            this.forced = forced;
         }
     }
 
@@ -542,7 +562,8 @@ public final class BusinessSoProtector {
                             + abiName + "/" + name);
                     continue;
                 }
-                String reason = skipReason(name, m);
+                boolean forced = isForcedBasename(name, opts.forceIncludeBasenames);
+                String reason = forced ? null : skipReason(name, m);
                 if (reason != null) {
                     result.skippedPolicy.add(new SoDecision(abiName, name, so.length(), 0, 0, reason));
                     System.out.println("SKIP business SO (" + reason + "): "
@@ -551,7 +572,7 @@ public final class BusinessSoProtector {
                 }
                 // SAFE/MAX: skip path-sensitive megacores (runtime L1/L2 may still
                 // encrypt them under AGGRESSIVE). See docs/so-load-contract.md.
-                if (m != Mode.AGGRESSIVE && isPathSensitive(so)) {
+                if (!forced && m != Mode.AGGRESSIVE && isPathSensitive(so)) {
                     basenameAbiBlock.putIfAbsent(name, "path_sensitive");
                     result.skippedPolicy.add(new SoDecision(
                             abiName, name, so.length(), 0, 0, "path_sensitive"));
@@ -626,10 +647,11 @@ public final class BusinessSoProtector {
         }
 
         // Group by basename; budget is charged for ALL ABIs that will be encrypted
-        // (same RC4 key across ABIs — partial encrypt would corrupt the other ABI).
+        // (basename-keyed table; PSO4 ABI isolation comes from ELF class/machine).
         Map<String, BasenameGroup> groups = new LinkedHashMap<>();
         for (Candidate c : primaryCandidates) {
-            BasenameGroup g = groups.computeIfAbsent(c.name, BasenameGroup::new);
+            BasenameGroup g = groups.computeIfAbsent(c.name,
+                    name -> new BasenameGroup(name, isForcedBasename(name, opts.forceIncludeBasenames)));
             // Prefer full multi-ABI set for delta accounting.
             List<Candidate> siblings = allByBasename.get(c.name);
             if (siblings != null) {
@@ -659,7 +681,7 @@ public final class BusinessSoProtector {
         long usedBudget = 0;
         List<BasenameGroup> selected = new ArrayList<>();
         for (BasenameGroup g : ordered) {
-            if (usesBudget(m) && g.maxFileBytes > maxFileBytes) {
+            if (!g.forced && usesBudget(m) && g.maxFileBytes > maxFileBytes) {
                 for (Candidate c : g.files) {
                     SoDecision d = new SoDecision(c.abi, c.name, c.fileBytes, c.textBytes,
                             c.estimatedDeltaBytes,
@@ -673,7 +695,7 @@ public final class BusinessSoProtector {
                 result.budgetTruncated = true;
                 continue;
             }
-            if (usesBudget(m) && usedBudget + g.totalDelta > budgetBytes && !selected.isEmpty()) {
+            if (!g.forced && usesBudget(m) && usedBudget + g.totalDelta > budgetBytes && !selected.isEmpty()) {
                 for (Candidate c : g.files) {
                     SoDecision d = new SoDecision(c.abi, c.name, c.fileBytes, c.textBytes,
                             c.estimatedDeltaBytes,
@@ -689,7 +711,7 @@ public final class BusinessSoProtector {
             // First selection may exceed budget if a single small group still fits poorly —
             // allow one group only when selected is empty and group alone exceeds budget?
             // Commercial: still skip if alone exceeds budget (avoid encrypting one 50MB lib).
-            if (usesBudget(m) && g.totalDelta > budgetBytes) {
+            if (!g.forced && usesBudget(m) && g.totalDelta > budgetBytes) {
                 for (Candidate c : g.files) {
                     SoDecision d = new SoDecision(c.abi, c.name, c.fileBytes, c.textBytes,
                             c.estimatedDeltaBytes,
@@ -703,7 +725,11 @@ public final class BusinessSoProtector {
                 continue;
             }
             selected.add(g);
-            usedBudget += g.totalDelta;
+            if (!g.forced) usedBudget += g.totalDelta;
+            else System.out.println("FORCE business SO: " + g.name
+                    + " files=" + g.files.size()
+                    + " est_delta_mb=" + String.format(Locale.US, "%.2f",
+                    g.totalDelta / (1024.0 * 1024.0)));
         }
 
         if (result.budgetTruncated) {
@@ -716,22 +742,25 @@ public final class BusinessSoProtector {
         }
 
         // Phase 2: encrypt selected.
-        Map<String, byte[]> keys = new LinkedHashMap<>();
         List<Entry> entries = new ArrayList<>();
         SecureRandom rng = new SecureRandom();
         for (BasenameGroup g : selected) {
-            byte[] key = keys.get(g.name);
-            if (key == null) {
-                key = new byte[16];
-                rng.nextBytes(key);
-                keys.put(g.name, key);
-                entries.add(new Entry(g.name, key));
-            }
+            byte[] key = new byte[16];
+            rng.nextBytes(key);
+            Entry entry = new Entry(g.name, key);
+            entries.add(entry);
             for (Candidate c : g.files) {
+                if (opts.memoryNative) {
+                    byte[] original = java.nio.file.Files.readAllBytes(c.so.toPath());
+                    byte[] normalized = ElfMemoryLayout.ensureSoname(original, c.name);
+                    if (normalized != original) java.nio.file.Files.write(c.so.toPath(), normalized);
+                }
                 if (opts.functionGranular) {
                     String[] evidence = encryptFunctionRanges(c.so, key, c.functionRanges, opts.recordEvidence);
                     if (evidence != null) result.verifiedFiles.put(c.path(), evidence);
                     result.protectedFunctionRegions += c.functionRanges.size();
+                    entry.ciphertextHashes.add(java.security.MessageDigest.getInstance("SHA-256")
+                            .digest(java.nio.file.Files.readAllBytes(c.so.toPath())));
                 } else {
                     encryptText(c.so, key);
                 }
@@ -962,7 +991,7 @@ public final class BusinessSoProtector {
         return buildSokeysBlob(entries, soWrapKey, false);
     }
 
-    /** Function-granular table used only by Mocika's PSF2-aware runtime. */
+    /** PSO4 函数区域密钥表；逐区域 ChaCha20 子密钥并认证各 ABI 完整密文摘要。 */
     public static byte[] buildFunctionSokeysBlob(List<Entry> entries, byte[] soWrapKey)
             throws Exception {
         return buildSokeysBlob(entries, soWrapKey, true);
@@ -971,12 +1000,24 @@ public final class BusinessSoProtector {
     private static byte[] buildSokeysBlob(List<Entry> entries, byte[] soWrapKey,
                                           boolean functionGranular) throws Exception {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        // 认证明文也绑定格式，外部标识被改成旧格式时不能绕过完整性校验。
+        if (functionGranular) bos.write(new byte[]{'P', 'S', 'O', '4'});
         writeU32(bos, entries.size());
         for (Entry e : entries) {
             byte[] name = e.name.getBytes(StandardCharsets.UTF_8);
             writeU16(bos, name.length);
             bos.write(name);
             bos.write(e.key);
+            if (functionGranular) {
+                if (e.ciphertextHashes.isEmpty() || e.ciphertextHashes.size() > 64) {
+                    throw new IllegalArgumentException("SO 密文摘要数量无效");
+                }
+                writeU16(bos, e.ciphertextHashes.size());
+                for (byte[] hash : e.ciphertextHashes) {
+                    if (hash.length != 32) throw new IllegalArgumentException("SO 密文摘要长度无效");
+                    bos.write(hash);
+                }
+            }
         }
         byte[] plain = bos.toByteArray();
         byte[] enc = CryptoUtils.aesGcmEncrypt(soWrapKey, plain);
@@ -984,8 +1025,11 @@ public final class BusinessSoProtector {
         out[0] = 'P';
         out[1] = 'S';
         out[2] = 'O';
-        out[3] = (byte) (functionGranular ? '2' : 'K');
+        out[3] = (byte) (functionGranular ? '4' : 'K');
         System.arraycopy(enc, 0, out, 4, enc.length);
+        if (functionGranular && out.length > 1024 * 1024) {
+            throw new IllegalArgumentException("SO 认证密钥表超过上限");
+        }
         return out;
     }
 
@@ -1157,13 +1201,18 @@ public final class BusinessSoProtector {
             try { inputHash = Pvm2Report.sha256(original); }
             finally { java.util.Arrays.fill(original, (byte) 0); }
         }
+        int[] identity = readElfIdentity(soFile);
         for (CodeRange range : ranges) {
+            byte[] regionKey = CryptoUtils.deriveSoRegionKey(
+                    key, soFile.getName(), identity[0], identity[1], range.offset, range.size);
             byte[] plain = readAt(soFile, range.offset, range.size);
-            byte[] enc = CryptoUtils.rc4Crypt(key, plain);
+            byte[] enc;
+            try { enc = CryptoUtils.soRegionCrypt(regionKey, plain); }
+            finally { java.util.Arrays.fill(regionKey, (byte) 0); }
             try { writeAt(soFile, range.offset, enc); }
             finally { java.util.Arrays.fill(plain, (byte) 0); java.util.Arrays.fill(enc, (byte) 0); }
         }
-        System.out.println("  function-granular regions=" + ranges.size());
+        System.out.println("  function-granular regions=" + ranges.size() + " cipher=chacha20-region-v2");
         if (!verify) return null;
         byte[] restored = java.nio.file.Files.readAllBytes(soFile.toPath());
         try {
@@ -1172,13 +1221,31 @@ public final class BusinessSoProtector {
             for (CodeRange range : readFunctionRanges(soFile)) {
                 int start = Math.toIntExact(range.offset);
                 byte[] encrypted = java.util.Arrays.copyOfRange(restored, start, start + range.size);
-                byte[] plain = CryptoUtils.rc4Crypt(key, encrypted);
+                byte[] regionKey = CryptoUtils.deriveSoRegionKey(
+                        key, soFile.getName(), identity[0], identity[1], range.offset, range.size);
+                byte[] plain;
+                try { plain = CryptoUtils.soRegionCrypt(regionKey, encrypted); }
+                finally { java.util.Arrays.fill(regionKey, (byte) 0); }
                 try { System.arraycopy(plain, 0, restored, start, plain.length); }
                 finally { java.util.Arrays.fill(encrypted, (byte) 0); java.util.Arrays.fill(plain, (byte) 0); }
             }
-            if (!inputHash.equals(Pvm2Report.sha256(restored))) throw new IllegalStateException("PSO2 还原结果与输入库不同");
+            if (!inputHash.equals(Pvm2Report.sha256(restored))) throw new IllegalStateException("PSO4 还原结果与输入库不同");
             return new String[] {inputHash, outputHash};
         } finally { java.util.Arrays.fill(restored, (byte) 0); }
+    }
+
+    /** 读取 ABI 隔离需要的 ELF class 与 e_machine；当前四种支持 ABI 由此可完全区分。 */
+    static int[] readElfIdentity(File soFile) throws Exception {
+        byte[] header = readAt(soFile, 0, 20);
+        if (header[0] != 0x7f || header[1] != 'E' || header[2] != 'L' || header[3] != 'F') {
+            throw new IllegalStateException("not an ELF file: " + soFile.getName());
+        }
+        int elfClass = header[4] & 0xff;
+        if (elfClass != 1 && elfClass != 2) {
+            throw new IllegalStateException("unsupported ELF class: " + soFile.getName());
+        }
+        int machine = (header[18] & 0xff) | ((header[19] & 0xff) << 8);
+        return new int[] {elfClass, machine};
     }
 
     private static void writeU16(ByteArrayOutputStream bos, int v) {

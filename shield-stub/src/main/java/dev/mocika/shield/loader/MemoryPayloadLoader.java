@@ -22,23 +22,33 @@ final class MemoryPayloadLoader {
         long totalBytes = 0;
         if (BuildConfig.LEGACY_BYTE_ARRAY) {
             byte[][] dexes = Ld.decryptDexBytes(context, profiler);
-            buffers = new ByteBuffer[dexes.length];
-            for (int index = 0; index < dexes.length; index++) {
-                ByteBuffer buffer = ByteBuffer.allocateDirect(dexes[index].length);
-                buffer.put(dexes[index]);
-                buffer.flip();
-                buffers[index] = buffer;
-                totalBytes += dexes[index].length;
+            try {
+                buffers = new ByteBuffer[dexes.length];
+                for (int index = 0; index < dexes.length; index++) {
+                    ByteBuffer buffer = ByteBuffer.allocateDirect(dexes[index].length);
+                    buffer.put(dexes[index]);
+                    buffer.flip();
+                    buffers[index] = buffer;
+                    totalBytes += dexes[index].length;
+                }
+                if (profiler != null) profiler.stage("direct_copy", dexes.length, totalBytes);
+            } finally {
+                DexCache.wipe(dexes);
             }
-            if (profiler != null) profiler.stage("direct_copy", dexes.length, totalBytes);
         } else {
             buffers = Ld.decryptDexBuffers(context, profiler);
             for (ByteBuffer buffer : buffers) totalBytes += buffer.remaining();
         }
         MocikaAssets.activateNativeOverlay(context);
-        MocikaNativeLibraries.install(context, parent);
-        ClassLoader loader = new InMemoryDexClassLoader(
-                buffers, MocikaNativeLibraries.searchPath(context), parent);
+        if (profiler != null) profiler.stage("native_overlay", 0, 0);
+        ClassLoader loader;
+        if (MocikaNativeLibraries.memoryRequired(context)) {
+            loader = MocikaNativeLibraries.memoryLoader(context, buffers, parent, profiler);
+        } else {
+            MocikaNativeLibraries.install(context, parent);
+            loader = new InMemoryDexClassLoader(
+                    buffers, MocikaNativeLibraries.searchPath(context), parent);
+        }
         if (profiler != null) profiler.stage("class_loader", buffers.length, totalBytes);
         return loader;
     }

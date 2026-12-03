@@ -58,10 +58,13 @@ use crate::zipalign::{align_apk_with_native_packaging, NativeLibraryPackaging};
 
 #[derive(Clone)]
 pub struct ProtectOptions {
+    /// USB 受控预置记录输出；密钥不写入 APK，不能随 APK 分发此文件。
+    pub offline_key_output: Option<PathBuf>,
     /// BYOS 构建端配置；认证凭据不得写入报告或 APK。
     pub byos_endpoint: Option<String>,
     pub byos_api_key: Option<String>,
     pub byos_auth: Option<crate::ByosAuth>,
+    pub protected_resource_manifest: Option<PathBuf>,
     pub runtime_ui: crate::RuntimeUiProtection,
     pub ui_packer_path: Option<PathBuf>,
     /// 用户对本次任务明确确认排除的、不受支持的 Native ABI。
@@ -93,6 +96,10 @@ pub struct ProtectOptions {
     pub pvm2_required_methods: Option<PathBuf>,
     /// Native 证据清单：模块/lib/ABI/库名.so、制表符、SDK 构建报告路径。
     pub native_vmp_evidence: Option<PathBuf>,
+    /// 强制纳入 SO 函数区域保护的库名；覆盖行业/路径敏感/预算跳过。
+    pub native_so_force_include: Vec<String>,
+    /// largeHeap 策略：None=auto，Some(true)=强制，Some(false)=关闭。
+    pub large_heap: Option<bool>,
     /// 加密 ARouter/TheRouter 路由索引 assets；需要配套壳运行时支持。
     pub protect_route_assets: bool,
     /// AAB dynamic-feature DEX staging root. Files use the same PVM2 key and
@@ -107,8 +114,7 @@ pub struct ProtectOptions {
     /// An external Play Asset Delivery reader owns file-path based access, so a
     /// zero AssetManager callsite count is valid for referenced PAS2 assets.
     pub allow_external_pas2_reader: bool,
-    /// AAB dynamic-feature native library staging root. Libraries use the same
-    /// PSO2 key table as base and are restored to their original module.
+    /// AAB 动态模块的 Native 库暂存目录；与 base 共用 PSO4 密钥表并还原到原模块。
     pub external_native_lib_dir: Option<PathBuf>,
 }
 
@@ -155,6 +161,16 @@ pub fn protect_apk(
     on_progress: impl Fn(ProgressEvent) + Send + 'static,
     cancel: Arc<AtomicBool>,
 ) -> std::result::Result<(), ShieldError> {
+    if let Some(path) = &opts.offline_key_output {
+        if opts.byos_endpoint.is_some()
+            || opts.protected_resource_manifest.is_some()
+            || path.exists()
+        {
+            return Err(ShieldError::from(anyhow::anyhow!(
+                "离线预置不能混用 BYOS/资源组服务，密钥输出路径必须不存在"
+            )));
+        }
+    }
     crate::remote_key::validate_options(
         opts.byos_endpoint.as_deref(),
         opts.byos_api_key.as_deref(),
@@ -225,6 +241,7 @@ fn protect_apk_inner(
     )
     .map_err(ShieldError::from)?;
     let mut native_transitions = std::collections::BTreeMap::new();
+    let mut native_coverage = Vec::new();
 
     let apktool = match &opts.apktool_path {
         Some(p) if p.exists() => p.clone(),
@@ -284,6 +301,27 @@ fn protect_apk_inner(
             "离线模式请使用标准 resources.zip，BYOS 资源只用于显式配置包外密钥的构建"
         )));
     }
+    if opts.offline_key_output.is_some() && !runtime_selection.offline_key_provider {
+        return Err(ShieldError::from(anyhow::anyhow!(
+            "离线预置需要重建支持包外密钥提供器的 Runtime"
+        )));
+    }
+    if runtime_selection.native_so_memory
+        && opts.byos_endpoint.is_none()
+        && opts.offline_key_output.is_none()
+    {
+        return Err(ShieldError::from(anyhow::anyhow!(
+            "SO 内存候选必须显式配置 BYOS 或 USB 包外密钥，不允许包内恢复密钥"
+        )));
+    }
+    if opts.protected_resource_manifest.is_some()
+        && (opts.byos_auth != Some(crate::ByosAuth::DeviceApproval)
+            || !runtime_selection.protected_resources_v1)
+    {
+        return Err(ShieldError::from(anyhow::anyhow!(
+            "业务资源动态授权需要支持 SSR1 的设备批准运行时"
+        )));
+    }
     if opts.runtime_ui.runtime_enabled() && !runtime_selection.runtime_ui {
         return Err(ShieldError::from(anyhow::anyhow!(
             "所选 Runtime 不支持运行时界面保护，请重新构建 resources.zip"
@@ -324,6 +362,13 @@ fn protect_apk_inner(
             "严格保护需要声明 native_so_functions=true 的新版 Runtime 资源包"
         )));
     }
+    if matches!(opts.protection_profile, ProtectionProfile::Strict)
+        && runtime_selection.native_so_format != Some(4)
+    {
+        return Err(ShieldError::from(anyhow::anyhow!(
+            "严格保护需要支持 PSO4 区域加密和密文完整性校验的新版 Runtime，请重新构建资源包"
+        )));
+    }
     if opts.xop_pvm2_packer_path.is_some()
         && opts.xop_true_vmp_prefixes.is_empty()
         && required.is_empty()
@@ -333,6 +378,11 @@ fn protect_apk_inner(
         )));
     }
     let policy = ProtectionPolicy::for_profile(opts.protection_profile, opts.ai_resistance);
+    if runtime_selection.native_so_memory && opts.protection_profile != ProtectionProfile::Strict {
+        return Err(ShieldError::from(anyhow::anyhow!(
+            "SO 内存候选必须使用 strict 保护和配套 Packer"
+        )));
+    }
     let fusion_plan = if opts.xop_pvm2_packer_path.is_some() {
         FusionPlan::for_policy(opts.protection_profile, opts.ai_resistance).with_embedded_pvm2()
     } else {
@@ -357,7 +407,7 @@ fn protect_apk_inner(
         println!(
             "融合契约: v{} DEXB v{} 状态={}（单壳约束={})",
             fusion_plan.contract_version,
-            if opts.byos_endpoint.is_some() {
+            if opts.byos_endpoint.is_some() || opts.offline_key_output.is_some() {
                 7
             } else {
                 fusion_plan.dex_protocol_version
@@ -420,6 +470,9 @@ fn protect_apk_inner(
 
     let temp_dir = create_temp_dir("shield-").map_err(ShieldError::from)?;
     let apk_dir = temp_dir.path().join("apk");
+    let resource_stage = temp_dir
+        .path()
+        .join(crate::protected_resources::RESOURCE_DIRECTORY);
 
     emit_progress(&on_progress, &cancel, ProgressStep::Unpack, "解包APK")?;
     print_step("解包APK");
@@ -439,6 +492,41 @@ fn protect_apk_inner(
     )
     .map_err(ShieldError::from)?;
     print_success("解包完成");
+    let mut protected_resources =
+        if let Some(manifest) = opts.protected_resource_manifest.as_deref() {
+            let assets = apk_dir.join("assets");
+            if !assets
+                .try_exists()
+                .map_err(anyhow::Error::from)
+                .map_err(ShieldError::from)?
+            {
+                fs::create_dir(&assets)
+                    .map_err(anyhow::Error::from)
+                    .map_err(ShieldError::from)?;
+            }
+            if assets
+                .join(crate::protected_resources::RESOURCE_DIRECTORY)
+                .symlink_metadata()
+                .is_ok()
+            {
+                return Err(ShieldError::from(anyhow::anyhow!(
+                    "APK 占用了业务资源保留目录"
+                )));
+            }
+            let prepared = crate::protected_resources::PreparedResources::prepare_with_modules(
+                manifest,
+                &assets,
+                &resource_stage,
+                opts.external_pvm2_dex_dir.as_deref(),
+            )
+            .map_err(ShieldError::from)?;
+            prepared
+                .remove_originals_with_modules(&assets, opts.external_pvm2_dex_dir.as_deref())
+                .map_err(ShieldError::from)?;
+            Some(prepared)
+        } else {
+            None
+        };
     if normalize_empty_resource_metadata(&apk_dir).map_err(ShieldError::from)? {
         print_success("已修正无资源 APK 的资源编译元数据");
     }
@@ -473,6 +561,17 @@ fn protect_apk_inner(
         opts.environment_policy,
     )
     .map_err(ShieldError::from)?;
+    if opts.large_heap != Some(false)
+        && (opts.large_heap == Some(true)
+            || !runtime_selection.dex_file_streaming
+            || runtime_selection.memory_dex)
+        && (matches!(opts.protection_profile, ProtectionProfile::Strict)
+            || opts.large_heap == Some(true))
+        && crate::protect::manifest::configure_large_heap(&apk_dir, opts.large_heap)
+            .map_err(ShieldError::from)?
+    {
+        print_success("大型多 DEX 包已补 android:largeHeap=true（降低低堆设备解包 OOM 风险）");
+    }
     crate::runtime_ui::write_manifest(&apk_dir, &opts.runtime_ui).map_err(ShieldError::from)?;
     print_success("Manifest修改完成");
     if opts.runtime_ui.runtime_enabled() {
@@ -510,13 +609,25 @@ fn protect_apk_inner(
     if let Some(auth) = opts.byos_auth {
         crate::protect::manifest::configure_byos(&apk_dir, auth).map_err(ShieldError::from)?;
     }
+    if runtime_selection.memory_dex_required {
+        crate::protect::manifest::require_memory_sdk(&apk_dir).map_err(ShieldError::from)?;
+    }
+    crate::protect::manifest::configure_key_source(
+        &apk_dir,
+        opts.byos_auth,
+        runtime_selection.risk_events_v1,
+    )
+    .map_err(ShieldError::from)?;
     let (ikm, project_identity, project_build_salt) = crate::project_protection::build_material(
         &crate::project_protection::default_directory().map_err(ShieldError::from)?,
         &package,
         &signature,
-        opts.byos_endpoint.is_some(),
+        opts.byos_endpoint.is_some() || opts.offline_key_output.is_some(),
     )
     .map_err(ShieldError::from)?;
+    if opts.offline_key_output.is_some() {
+        crate::protect::manifest::configure_offline_keys(&apk_dir).map_err(ShieldError::from)?;
+    }
     emit_progress(
         &on_progress,
         &cancel,
@@ -525,7 +636,9 @@ fn protect_apk_inner(
             "自动使用项目保护身份：{}（{}）；{}",
             package,
             &project_identity.id[..12],
-            if opts.byos_endpoint.is_some() {
+            if opts.offline_key_output.is_some() {
+                "USB 受控预置，安装后须由管理员配置设备密钥"
+            } else if opts.byos_endpoint.is_some() {
                 "BYOS 模式，启动需要联网鉴权"
             } else {
                 "本机保存，手机安装即用"
@@ -533,12 +646,16 @@ fn protect_apk_inner(
         ),
     )?;
     let mut method_report = None;
+    let mut therouter_source_scan = false;
 
     if let Some(packer) = opts.xop_pvm2_packer_path.as_deref() {
         let staged_external_assets = stage_external_pas2_assets(
             &apk_dir,
             opts.external_pas2_assets_dir.as_deref(),
             &opts.deferred_pas2_asset_modules,
+            protected_resources
+                .as_ref()
+                .is_some_and(|resources| resources.contains_module_resources()),
         )
         .map_err(ShieldError::from)?;
         let staged_external_native =
@@ -565,6 +682,11 @@ fn protect_apk_inner(
             staged_external =
                 stage_external_pvm2_dexes(&apk_dir, opts.external_pvm2_dex_dir.as_deref())
                     .map_err(ShieldError::from)?;
+            let archived = crate::protect::native_archive::promote(
+                &apk_dir,
+                runtime_selection.native_archive_refs,
+            )
+            .map_err(ShieldError::from)?;
             let assets = crate::protect::xop_pvm2::transform_assets(
                 &java,
                 packer,
@@ -599,12 +721,33 @@ fn protect_apk_inner(
                 &java,
                 packer,
                 &apk_dir,
-                &ikm,
-                &signature,
-                !native_records.is_empty(),
+                &crate::dex_packer::derive_native_so_key(&ikm, &signature),
+                &archived,
+                &opts.native_so_force_include,
+                runtime_selection.native_so_memory,
             )
             .map_err(ShieldError::from)?;
             native_transitions = transitions;
+            for path in &archived {
+                if !native_transitions.contains_key(path) {
+                    return Err(ShieldError::from(anyhow::anyhow!(
+                        "归档 SO {path} 未通过保护转换，拒绝不完整覆盖"
+                    )));
+                }
+            }
+            native_coverage = native.coverage;
+            for row in &mut native_coverage {
+                let path = row
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                row["source"] = if archived.iter().any(|p| path == format!("lib/{p}")) {
+                    "native_archive"
+                } else {
+                    "apk_lib"
+                }
+                .into();
+            }
             restore_external_native_libraries(&staged_external_native)
                 .map_err(ShieldError::from)?;
             print_success(&format!(
@@ -619,13 +762,16 @@ fn protect_apk_inner(
             ));
         } else if !staged_external_assets.is_empty() || !staged_external_native.is_empty() {
             return Err(ShieldError::from(anyhow::anyhow!(
-                "AAB 外部 assets/lib 仅在 strict 模式执行 PAS2/PSO2 全量保护；拒绝生成明文模块"
+                "AAB 外部 assets/lib 仅在 strict 模式执行 PAS2/PSO4 全量保护；拒绝生成明文模块"
             )));
         } else {
             staged_external =
                 stage_external_pvm2_dexes(&apk_dir, opts.external_pvm2_dex_dir.as_deref())
                     .map_err(ShieldError::from)?;
         }
+        therouter_source_scan =
+            crate::protect::dex::prepare_therouter_scan(&java, packer, &apk_dir)
+                .map_err(ShieldError::from)?;
         let mut modules = std::collections::BTreeMap::new();
         for entry in fs::read_dir(&apk_dir)
             .map_err(anyhow::Error::from)
@@ -758,7 +904,11 @@ fn protect_apk_inner(
     let compression_layers = opts.ai_resistance.compression_layers();
     print_success(&format!(
         "DEXB v{} AI 抵抗 {}：使用 {} 层压缩",
-        if opts.byos_endpoint.is_some() { 7 } else { 6 },
+        if opts.byos_endpoint.is_some() || opts.offline_key_output.is_some() {
+            7
+        } else {
+            6
+        },
         opts.ai_resistance.as_str(),
         compression_layers
     ));
@@ -767,6 +917,7 @@ fn protect_apk_inner(
             crate::remote_key::register_ikm(endpoint, &ikm, api_key, auth)
                 .map_err(ShieldError::from)?,
         ),
+        _ if opts.offline_key_output.is_some() => Some(format!("{:032x}", rand::random::<u128>())),
         _ => None,
     };
     let cache_identity = process_dex(
@@ -774,13 +925,26 @@ fn protect_apk_inner(
         &signature,
         &ikm,
         compression_layers,
-        byos_token.as_deref().zip(opts.byos_endpoint.as_deref()),
+        byos_token
+            .as_deref()
+            .zip(opts.byos_endpoint.as_deref().or_else(|| {
+                opts.offline_key_output
+                    .as_ref()
+                    .map(|_| crate::offline_key::ENDPOINT)
+            })),
         opts.protect_route_assets,
+        therouter_source_scan,
     )
     .map_err(ShieldError::from)?;
     add_cache_identity(&apk_dir, &cache_identity).map_err(ShieldError::from)?;
     if runtime_selection.memory_dex {
-        add_memory_payload_metrics(&apk_dir, &cache_identity).map_err(ShieldError::from)?;
+        add_memory_payload_metrics(
+            &apk_dir,
+            &cache_identity,
+            runtime_selection.memory_dex_required,
+            runtime_selection.native_so_memory,
+        )
+        .map_err(ShieldError::from)?;
     }
 
     emit_progress(
@@ -832,6 +996,7 @@ fn protect_apk_inner(
     }
     let identity_report =
         method_report.get_or_insert_with(crate::protection_report::MethodReport::native_only);
+    identity_report.native_so = native_coverage;
     identity_report.build.insert(
         "route_assets".into(),
         if opts.protect_route_assets {
@@ -854,7 +1019,7 @@ fn protect_apk_inner(
     }
     identity_report.build.insert(
         "key_material_source".into(),
-        if opts.byos_endpoint.is_some() {
+        if opts.byos_endpoint.is_some() || opts.offline_key_output.is_some() {
             "independent_random_per_build"
         } else {
             "local_project_seed_hkdf"
@@ -863,7 +1028,9 @@ fn protect_apk_inner(
     );
     identity_report.build.insert(
         "key_delivery".into(),
-        if let Some(auth) = opts.byos_auth {
+        if opts.offline_key_output.is_some() {
+            "usb_provisioned_external_key"
+        } else if let Some(auth) = opts.byos_auth {
             auth.as_str()
         } else {
             "install_and_run_public_recovery_path"
@@ -898,6 +1065,61 @@ fn protect_apk_inner(
         }
     }
 
+    if let Some(prepared) = protected_resources.as_mut() {
+        check_cancel(&cancel)?;
+        prepared
+            .register_android(
+                opts.byos_endpoint.as_deref().unwrap(),
+                opts.byos_api_key.as_deref().unwrap(),
+                &resource_stage,
+            )
+            .map_err(ShieldError::from)?;
+        prepared
+            .place_module_resources(&resource_stage, opts.external_pvm2_dex_dir.as_deref())
+            .map_err(ShieldError::from)?;
+        fs::rename(
+            &resource_stage,
+            apk_dir
+                .join("assets")
+                .join(crate::protected_resources::RESOURCE_DIRECTORY),
+        )
+        .map_err(anyhow::Error::from)
+        .map_err(ShieldError::from)?;
+        method_report
+            .get_or_insert_with(crate::protection_report::MethodReport::native_only)
+            .build
+            .insert(
+                "protected_resources".into(),
+                serde_json::json!({"format": 1, "build_id": prepared.build_id(), "index_sha256": prepared.index_digest(),
+                "resources": prepared.evidence().collect::<Vec<_>>() }),
+            );
+    }
+    if runtime_selection.risk_events_v1 {
+        let mut scopes =
+            vec![serde_json::json!({"token_id": byos_token, "build_id": "", "resource_group": ""})];
+        let index_path = apk_dir.join("assets/shellsmith-resources/index.json");
+        if index_path.is_file() {
+            let index: serde_json::Value = serde_json::from_slice(
+                &fs::read(index_path)
+                    .map_err(anyhow::Error::from)
+                    .map_err(ShieldError::from)?,
+            )
+            .map_err(anyhow::Error::from)
+            .map_err(ShieldError::from)?;
+            if let Some(groups) = index["groups"].as_object() {
+                for (group, token) in groups {
+                    scopes.push(serde_json::json!({"token_id": token, "build_id": index["build_id"], "resource_group": group}));
+                }
+            }
+        }
+        fs::create_dir_all(apk_dir.join("assets"))
+            .map_err(anyhow::Error::from)
+            .map_err(ShieldError::from)?;
+        fs::write(apk_dir.join("assets/shellsmith-risk-v1.json"), serde_json::to_vec(&serde_json::json!({
+            "key_source": "byos", "risk_protocol": 1, "server_url": opts.byos_endpoint, "scopes": scopes
+        })).map_err(anyhow::Error::from).map_err(ShieldError::from)?)
+            .map_err(anyhow::Error::from).map_err(ShieldError::from)?;
+    }
     emit_progress(&on_progress, &cancel, ProgressStep::Repack, "重打包APK")?;
     print_step("重打包APK");
     run_apktool_command(
@@ -1001,11 +1223,27 @@ fn protect_apk_inner(
         }
     }
     verify_in_apk(&opts.output, &injected_runtime).map_err(ShieldError::from)?;
+    if let Some(prepared) = protected_resources.as_ref() {
+        check_cancel(&cancel)?;
+        prepared
+            .verify_zip(&opts.output, "assets/")
+            .map_err(ShieldError::from)?;
+    }
     print_success("APK数据对齐完成");
     if let Some(report) = method_report.as_mut() {
         report
             .bind(&opts.output, false)
             .map_err(ShieldError::from)?;
+    }
+    if let Some(path) = &opts.offline_key_output {
+        crate::offline_key::export(
+            path,
+            &package,
+            &signature,
+            byos_token.as_deref().unwrap(),
+            &ikm,
+        )
+        .map_err(ShieldError::from)?;
     }
     Ok(method_report)
 }
@@ -1066,6 +1304,7 @@ fn stage_external_pas2_assets(
     apk_dir: &Path,
     external_root: Option<&Path>,
     deferred_modules: &[String],
+    allow_empty: bool,
 ) -> anyhow::Result<Vec<StagedExternalAsset>> {
     let Some(external_root) = external_root else {
         return Ok(Vec::new());
@@ -1130,6 +1369,9 @@ fn stage_external_pas2_assets(
         }
     }
     if staged.is_empty() {
+        if allow_empty {
+            return Ok(staged);
+        }
         anyhow::bail!("AAB 外部模块未包含可保护的 assets 文件");
     }
     let deferred_index = apk_dir.join("assets/protector/deferred-assets.sha256");
@@ -1500,9 +1742,13 @@ mod tests {
         std::fs::create_dir_all(original.parent().unwrap()).unwrap();
         std::fs::write(&original, b"plain").unwrap();
 
-        let staged =
-            stage_external_pas2_assets(&apk, Some(temp.path().join("modules").as_path()), &[])
-                .unwrap();
+        let staged = stage_external_pas2_assets(
+            &apk,
+            Some(temp.path().join("modules").as_path()),
+            &[],
+            false,
+        )
+        .unwrap();
         assert!(!apk.join("assets/protector/deferred-assets.sha256").exists());
         assert_eq!(std::fs::read(&staged[0].staged_plain).unwrap(), b"plain");
         assert!(restore_external_pas2_assets(&staged).is_err());
@@ -1534,6 +1780,7 @@ mod tests {
             &apk,
             Some(temp.path().join("modules").as_path()),
             &["on_demand".to_string()],
+            false,
         )
         .unwrap();
         assert_eq!(staged.iter().filter(|item| item.deferred).count(), 1);

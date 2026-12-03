@@ -1,6 +1,6 @@
 [package]
 name = "mocikashield-api19"
-version = "1.11.0"
+version = "1.12.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 build = "../../src/main/rust/build.rs"
@@ -16,6 +16,7 @@ crate-type = ["cdylib"]
 jni = "0.21"
 zstd = { version = "0.13", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+chacha20 = { version = "0.9", default-features = false }
 hkdf = "0.12"
 sha2 = "0.10"
 

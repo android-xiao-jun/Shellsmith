@@ -1,4 +1,5 @@
-use std::io::Cursor;
+use std::io::{Cursor, Read};
+use zeroize::Zeroizing;
 
 use super::crypto;
 
@@ -98,9 +99,10 @@ fn extract_at(dex_bytes: &[u8], mshd_pos: usize) -> Result<&[u8]> {
     Ok(&dex_bytes[len_end..len_end + payload_len])
 }
 
+// 自管副本在成功、错误退出及 JNI 移交后清理；不覆盖 ART 或业务持有的数据。
 pub struct ParsedPayload<'a> {
     pub expected_signature: String,
-    pub ikm: Vec<u8>,
+    pub ikm: Zeroizing<Vec<u8>>,
     pub nonce: [u8; DEXB_NONCE_LEN],
     pub ciphertext: &'a [u8],
     pub compression_layers: u8,
@@ -109,11 +111,11 @@ pub struct ParsedPayload<'a> {
 
 pub struct DecodedPayload {
     pub expected_signature: String,
-    pub dex_files: Vec<Vec<u8>>,
-    pub xop_pvm2: Option<(Vec<u8>, [u8; 16])>,
-    pub assets_pas2_key: [u8; 16],
-    pub native_so_key: [u8; 16],
-    pub route_assets_key: [u8; 32],
+    pub dex_files: Zeroizing<Vec<Vec<u8>>>,
+    pub xop_pvm2: Option<(Vec<u8>, Zeroizing<[u8; 16]>)>,
+    pub assets_pas2_key: Zeroizing<[u8; 16]>,
+    pub native_so_key: Zeroizing<[u8; 16]>,
+    pub route_assets_key: Zeroizing<[u8; 32]>,
 }
 
 #[cfg(test)]
@@ -190,7 +192,7 @@ pub fn parse_header_with_fetch<'a>(
 
             let expected_signature = String::from_utf8(bin_data[sig_start..sig_end].to_vec())
                 .map_err(|_| "v5 header 中的签名不是合法 UTF-8 字符串".to_string())?;
-            let ikm = bin_data[ikm_start..ikm_end].to_vec();
+            let ikm = Zeroizing::new(bin_data[ikm_start..ikm_end].to_vec());
             let nonce: [u8; DEXB_NONCE_LEN] = bin_data[ikm_end..nonce_end]
                 .try_into()
                 .map_err(|_| "nonce 字段解析失败".to_string())?;
@@ -265,12 +267,13 @@ pub fn parse_header_with_fetch<'a>(
                 bin_data[wrapped_end..nonce_end]
                     .try_into()
                     .map_err(|_| "payload nonce 字段解析失败".to_string())?;
-            let envelope_key = crypto::derive_envelope_key(cert_fingerprint, &build_id);
-            let ikm = crypto::decrypt(
+            let envelope_key =
+                Zeroizing::new(crypto::derive_envelope_key(cert_fingerprint, &build_id));
+            let ikm = Zeroizing::new(crypto::decrypt(
                 &bin_data[wrapped_len_end..wrapped_end],
                 &envelope_key,
                 &wrap_nonce,
-            )?;
+            )?);
             if ikm.is_empty() {
                 return Err("v6 IKM 为空".to_string());
             }
@@ -330,7 +333,7 @@ pub fn parse_header_with_fetch<'a>(
             if ciphertext.len() < 16 {
                 return Err("v7 密文截断".into());
             }
-            let ikm = fetch(url, token, signature)?;
+            let ikm = Zeroizing::new(fetch(url, token, signature)?);
             if ikm.len() != 32 {
                 return Err("v7 IKM 长度无效".into());
             }
@@ -352,8 +355,11 @@ pub fn parse_and_decompress_all(
     bin_data: &[u8],
     cert_fingerprint: &[u8],
 ) -> Result<(String, Vec<Vec<u8>>)> {
-    let decoded = parse_and_decompress_payload(bin_data, cert_fingerprint)?;
-    Ok((decoded.expected_signature, decoded.dex_files))
+    let mut decoded = parse_and_decompress_payload(bin_data, cert_fingerprint)?;
+    Ok((
+        decoded.expected_signature,
+        std::mem::take(&mut *decoded.dex_files),
+    ))
 }
 
 #[cfg(test)]
@@ -366,10 +372,30 @@ pub fn parse_and_decompress_payload(
     })
 }
 
+#[cfg(test)]
 pub fn parse_and_decompress_payload_with_fetch(
     bin_data: &[u8],
     cert_fingerprint: &[u8],
     fetch: impl FnOnce(&str, &str, &str) -> Result<Vec<u8>>,
+) -> Result<DecodedPayload> {
+    let mut files = Zeroizing::new(Vec::new());
+    let mut owned = Zeroizing::new(bin_data.to_vec());
+    let mut decoded =
+        visit_payload_with_fetch(&mut owned, cert_fingerprint, fetch, true, |_, bytes| {
+            files.push(bytes.to_vec());
+            Ok(())
+        })?;
+    decoded.dex_files = files;
+    Ok(decoded)
+}
+
+/// 认证整个载荷后逐个移交 DEX，调用方不能发布尚未完整校验的临时文件。
+pub fn visit_payload_with_fetch(
+    bin_data: &mut [u8],
+    cert_fingerprint: &[u8],
+    fetch: impl FnOnce(&str, &str, &str) -> Result<Vec<u8>>,
+    decode_dex: bool,
+    visit: impl FnMut(usize, &[u8]) -> Result<()>,
 ) -> Result<DecodedPayload> {
     if bin_data.len() < 12 {
         return Err(format!(
@@ -403,28 +429,46 @@ pub fn parse_and_decompress_payload_with_fetch(
         4 => Err("格式版本不支持，请重新加固".to_string()),
         5..=7 => {
             let payload = parse_header_with_fetch(bin_data, cert_fingerprint, fetch)?;
-            let plaintext = crypto::decrypt_with_aad(
-                payload.ciphertext,
-                &crypto::derive_key(&payload.ikm, &payload.nonce, cert_fingerprint),
+            let key = Zeroizing::new(crypto::derive_key(
+                &payload.ikm,
                 &payload.nonce,
-                payload.aad,
-            )?;
-            let (dex_files, xop_code) =
-                parse_entries(&plaintext, dex_count, payload.compression_layers, true)?;
-            let xop_pvm2 = xop_code.map(|code| {
-                (
-                    code,
-                    crypto::derive_xop_pvm2_key(&payload.ikm, cert_fingerprint),
-                )
-            });
-            Ok(DecodedPayload {
+                cert_fingerprint,
+            ));
+            if !payload.expected_signature.is_empty()
+                && payload.expected_signature.as_bytes() != cert_fingerprint
+            {
+                return Err("运行签名不匹配".into());
+            }
+            let xop_key =
+                Zeroizing::new(crypto::derive_xop_pvm2_key(&payload.ikm, cert_fingerprint));
+            let offset = bin_data.len() - payload.ciphertext.len();
+            let aad_length = payload.aad.len();
+            let nonce = payload.nonce;
+            let layers = payload.compression_layers;
+            let mut decoded = DecodedPayload {
                 expected_signature: payload.expected_signature,
-                dex_files,
-                xop_pvm2,
-                assets_pas2_key: crypto::derive_assets_pas2_key(&payload.ikm, cert_fingerprint),
-                native_so_key: crypto::derive_native_so_key(&payload.ikm, cert_fingerprint),
-                route_assets_key: crypto::derive_route_assets_key(&payload.ikm, cert_fingerprint),
-            })
+                dex_files: Zeroizing::new(Vec::new()),
+                xop_pvm2: None,
+                assets_pas2_key: Zeroizing::new(crypto::derive_assets_pas2_key(
+                    &payload.ikm,
+                    cert_fingerprint,
+                )),
+                native_so_key: Zeroizing::new(crypto::derive_native_so_key(
+                    &payload.ikm,
+                    cert_fingerprint,
+                )),
+                route_assets_key: Zeroizing::new(crypto::derive_route_assets_key(
+                    &payload.ikm,
+                    cert_fingerprint,
+                )),
+            };
+            // 释放头部借用后，在 JNI 已拥有的缓冲内认证解密，避免再复制整个压缩载荷。
+            let (header, ciphertext) = bin_data.split_at_mut(offset);
+            let plaintext =
+                crypto::decrypt_in_place(ciphertext, &key, &nonce, &header[..aad_length])?;
+            decoded.xop_pvm2 = visit_entries(plaintext, dex_count, layers, decode_dex, visit)?
+                .map(|code| (code, xop_key));
+            Ok(decoded)
         }
         _ => Err(format!("不支持的版本: {}，当前支持 v5/v6/v7", version)),
     }
@@ -434,68 +478,43 @@ pub fn parse_and_decompress_payload_with_fetch(
 /// container, but only decompress the tiny PVM2 sidecar instead of every cached DEX.
 type RuntimeSidecars = (
     String,
-    Option<(Vec<u8>, [u8; 16])>,
-    [u8; 16],
-    [u8; 16],
-    [u8; 32],
+    Option<(Vec<u8>, Zeroizing<[u8; 16]>)>,
+    Zeroizing<[u8; 16]>,
+    Zeroizing<[u8; 16]>,
+    Zeroizing<[u8; 32]>,
 );
 
 #[cfg(test)]
 pub fn parse_xop_pvm2_payload(bin_data: &[u8], cert_fingerprint: &[u8]) -> Result<RuntimeSidecars> {
-    parse_xop_pvm2_payload_with_fetch(bin_data, cert_fingerprint, |_, _, _| {
+    let mut owned = Zeroizing::new(bin_data.to_vec());
+    parse_xop_pvm2_payload_with_fetch(&mut owned, cert_fingerprint, |_, _, _| {
         Err("BYOS_IKM_REQUIRED".into())
     })
 }
 
 pub fn parse_xop_pvm2_payload_with_fetch(
-    bin_data: &[u8],
+    bin_data: &mut [u8],
     cert_fingerprint: &[u8],
     fetch: impl FnOnce(&str, &str, &str) -> Result<Vec<u8>>,
 ) -> Result<RuntimeSidecars> {
-    if bin_data.len() < 12 || &bin_data[0..4] != b"DEXB" {
-        return Err("invalid DEXB payload".to_string());
-    }
-    let dex_count = u32::from_le_bytes(
-        bin_data[8..12]
-            .try_into()
-            .map_err(|_| "dex_count 字段解析失败".to_string())?,
-    );
-    if dex_count > MAX_DEX_COUNT {
-        return Err(format!("dex_count {dex_count} 超过上限 {MAX_DEX_COUNT}"));
-    }
-    let payload = parse_header_with_fetch(bin_data, cert_fingerprint, fetch)?;
-    let plaintext = crypto::decrypt_with_aad(
-        payload.ciphertext,
-        &crypto::derive_key(&payload.ikm, &payload.nonce, cert_fingerprint),
-        &payload.nonce,
-        payload.aad,
-    )?;
-    let (_, xop_code) = parse_entries(&plaintext, dex_count, payload.compression_layers, false)?;
-    let assets_key = crypto::derive_assets_pas2_key(&payload.ikm, cert_fingerprint);
-    let native_so_key = crypto::derive_native_so_key(&payload.ikm, cert_fingerprint);
-    let route_assets_key = crypto::derive_route_assets_key(&payload.ikm, cert_fingerprint);
+    let decoded =
+        visit_payload_with_fetch(bin_data, cert_fingerprint, fetch, false, |_, _| Ok(()))?;
     Ok((
-        payload.expected_signature,
-        xop_code.map(|code| {
-            (
-                code,
-                crypto::derive_xop_pvm2_key(&payload.ikm, cert_fingerprint),
-            )
-        }),
-        assets_key,
-        native_so_key,
-        route_assets_key,
+        decoded.expected_signature,
+        decoded.xop_pvm2,
+        decoded.assets_pas2_key,
+        decoded.native_so_key,
+        decoded.route_assets_key,
     ))
 }
 
-type ParsedEntries = (Vec<Vec<u8>>, Option<Vec<u8>>);
-
-fn parse_entries(
+fn visit_entries(
     plaintext: &[u8],
     dex_count: u32,
     compression_layers: u8,
     decode_dex: bool,
-) -> Result<ParsedEntries> {
+    mut visit: impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Result<Option<Vec<u8>>> {
     if !(1..=3).contains(&compression_layers) {
         return Err(format!("不支持的 DEXB 压缩层数: {compression_layers}"));
     }
@@ -535,9 +554,8 @@ fn parse_entries(
     }
 
     let mut data_offset = cursor.position() as usize;
-    let mut dex_files = Vec::new();
     let mut xop_pvm2 = None;
-    let mut saw_dex = false;
+    let mut dex_index = 0;
 
     for (name, compressed_size, original_size) in metas {
         let end = data_offset
@@ -562,44 +580,71 @@ fn parse_entries(
                 return Err("重复的 Xop PVM2 载荷".to_string());
             }
         } else if name.ends_with(".dex") {
-            saw_dex = true;
             if decode_dex {
-                dex_files.push(decompress_entry(
+                let dex = Zeroizing::new(decompress_entry(
                     &plaintext[data_offset..end],
                     compression_layers,
                     original_size,
                 )?);
+                visit(dex_index, &dex)?;
             }
+            dex_index += 1;
         } else {
             return Err(format!("不支持的 DEXB entry: {name}"));
         }
         data_offset += compressed_size;
     }
 
-    if !saw_dex {
+    // 仅运行时恢复可使用独立 PVM2 容器；完整解包仍必须包含实际 DEX。
+    if dex_index == 0 && (decode_dex || xop_pvm2.is_none()) {
         return Err("DEXB 不含 DEX entry".to_string());
     }
-    Ok((dex_files, xop_pvm2))
+    Ok(xop_pvm2)
 }
 
 fn decompress_entry(data: &[u8], compression_layers: u8, original_size: usize) -> Result<Vec<u8>> {
-    let mut decompressed = zstd::decode_all(data).map_err(|e| format!("Zstd 解压失败: {e}"))?;
-    for _ in 1..compression_layers {
-        decompressed =
-            zstd::decode_all(&decompressed[..]).map_err(|e| format!("Zstd 解压失败: {e}"))?;
+    if original_size > MAX_PAYLOAD_LEN {
+        return Err("DEXB entry 原始长度超过上限".into());
     }
+    // 各压缩层以标准 Reader 串接，不同时保留每层完整解压结果。
+    let mut reader: Box<dyn Read + '_> = Box::new(Cursor::new(data));
+    for _ in 0..compression_layers {
+        reader = Box::new(
+            zstd::stream::read::Decoder::new(reader).map_err(|e| format!("Zstd 解压失败: {e}"))?,
+        );
+    }
+    let mut decompressed = Zeroizing::new(Vec::new());
+    reader
+        .take(original_size as u64 + 1)
+        .read_to_end(&mut decompressed)
+        .map_err(|e| format!("Zstd 解压失败: {e}"))?;
     if decompressed.len() != original_size {
         return Err(format!(
             "解压后大小不匹配: 期望 {original_size}，实际 {}",
             decompressed.len()
         ));
     }
-    Ok(decompressed)
+    Ok(std::mem::take(&mut *decompressed))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 串联解压拒绝超额输出和声明长度溢出() {
+        let expected = vec![3; 1024 * 1024];
+        let mut compressed = expected.clone();
+        for layers in 1..=3 {
+            compressed = zstd::encode_all(compressed.as_slice(), 3).unwrap();
+            assert_eq!(
+                decompress_entry(&compressed, layers, expected.len()).unwrap(),
+                expected
+            );
+            assert!(decompress_entry(&compressed, layers, 1).is_err());
+        }
+        assert!(decompress_entry(&[], 1, MAX_PAYLOAD_LEN + 1).is_err());
+    }
     use chacha20poly1305::{
         aead::{Aead, KeyInit},
         ChaCha20Poly1305, Nonce,
@@ -652,6 +697,53 @@ mod tests {
         cipher
             .encrypt(Nonce::from_slice(&nonce), plaintext)
             .unwrap()
+    }
+
+    #[test]
+    fn jni_handoff_fixture() {
+        // v5 仅用于宿主 JNI 检查；不作为新发布产物格式。
+        let signature = "AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899";
+        let ikm = [9u8; 32];
+        let nonce = [7u8; DEXB_NONCE_LEN];
+        let sizes = if std::env::var_os("SHELLSMITH_JNI_LARGE_DEX").is_some() {
+            [20 * 1024 * 1024; 3]
+        } else {
+            [137, 65539, 1048579]
+        };
+        let data: Vec<Vec<u8>> = sizes
+            .iter()
+            .enumerate()
+            .map(|(index, size)| (0..*size).map(|p| ((p * 31 + index) % 251) as u8).collect())
+            .collect();
+        let entries = [
+            ("classes.dex", data[0].as_slice()),
+            ("classes2.dex", data[1].as_slice()),
+            ("classes3.dex", data[2].as_slice()),
+        ];
+        let plain = build_plaintext_entries(&entries);
+        let encrypted = build_encrypted_payload(&plain, &ikm, nonce, signature.as_bytes());
+        let mut bin = b"DEXB".to_vec();
+        bin.extend_from_slice(&5u32.to_le_bytes());
+        bin.extend_from_slice(&3u32.to_le_bytes());
+        bin.push(signature.len() as u8);
+        bin.extend_from_slice(signature.as_bytes());
+        bin.push(ikm.len() as u8);
+        bin.extend_from_slice(&ikm);
+        bin.extend_from_slice(&nonce);
+        bin.extend_from_slice(&encrypted);
+        assert_eq!(
+            parse_and_decompress_all(&bin, signature.as_bytes())
+                .unwrap()
+                .1,
+            data
+        );
+        if let Some(path) = std::env::var_os("SHELLSMITH_JNI_DEX_FIXTURE") {
+            let mut dex = b"DEX_STUB_CONTENT_".to_vec();
+            dex.extend_from_slice(b"MSHD");
+            dex.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+            dex.extend_from_slice(&bin);
+            std::fs::write(path, dex).unwrap();
+        }
     }
 
     #[test]
@@ -740,25 +832,37 @@ mod tests {
         bin.extend_from_slice(&ciphertext);
 
         let decoded = parse_and_decompress_payload(&bin, signature.as_bytes()).unwrap();
-        assert_eq!(decoded.dex_files, [b"dex-data".to_vec()]);
+        // 类型门禁：移除任何一处退出清理包装时，此检查必须无法编译。
+        fn wipes_on_drop(_: &impl zeroize::ZeroizeOnDrop) {}
+        wipes_on_drop(&parse_header(&bin, signature.as_bytes()).unwrap().ikm);
+        wipes_on_drop(&decoded.dex_files);
+        wipes_on_drop(&decoded.assets_pas2_key);
+        wipes_on_drop(&decoded.native_so_key);
+        wipes_on_drop(&decoded.route_assets_key);
+        wipes_on_drop(&decoded.xop_pvm2.as_ref().unwrap().1);
+        assert_eq!(*decoded.dex_files, [b"dex-data".to_vec()]);
         let (code, key) = decoded.xop_pvm2.unwrap();
         assert_eq!(code, b"code-bin");
-        assert_eq!(key, crypto::derive_xop_pvm2_key(ikm, signature.as_bytes()));
+        assert_eq!(*key, crypto::derive_xop_pvm2_key(ikm, signature.as_bytes()));
 
         let (expected, sidecar, assets_key, native_so_key, route_assets_key) =
             parse_xop_pvm2_payload(&bin, signature.as_bytes()).unwrap();
+        wipes_on_drop(&sidecar.as_ref().unwrap().1);
+        wipes_on_drop(&assets_key);
+        wipes_on_drop(&native_so_key);
+        wipes_on_drop(&route_assets_key);
         assert_eq!(expected, signature);
         assert_eq!(sidecar.unwrap().0, b"code-bin");
         assert_eq!(
-            assets_key,
+            *assets_key,
             crypto::derive_assets_pas2_key(ikm, signature.as_bytes())
         );
         assert_eq!(
-            native_so_key,
+            *native_so_key,
             crypto::derive_native_so_key(ikm, signature.as_bytes())
         );
         assert_eq!(
-            route_assets_key,
+            *route_assets_key,
             crypto::derive_route_assets_key(ikm, signature.as_bytes())
         );
         *bin.last_mut().unwrap() ^= 1;

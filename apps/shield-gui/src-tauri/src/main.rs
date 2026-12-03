@@ -88,6 +88,10 @@ struct ProtectRequest {
     pvm2_required_methods: Option<String>,
     native_vmp_evidence: Option<String>,
     #[serde(default)]
+    native_so_force_include: Vec<String>,
+    offline_key_output: Option<String>,
+    protected_resource_manifest: Option<String>,
+    #[serde(default)]
     protect_route_assets: bool,
     certificate_id: Option<String>,
 }
@@ -122,6 +126,20 @@ async fn protect_aab(
     let certificate = certificate_state
         .get_certificate(&request.certificate_id)?
         .ok_or_else(|| "未找到 AAB 签名证书".to_string())?;
+    let resource_byos = match (
+        request.protected_resource_manifest.as_ref(),
+        request.byos_profile_id.as_deref(),
+    ) {
+        (Some(_), Some(id)) => {
+            let loaded = byos::load(&certificate_state, id)?;
+            if loaded.profile.auth_mode != "device_approval" {
+                return Err("AAB 资源组授权需要设备批准 BYOS 配置".into());
+            }
+            Some(loaded)
+        }
+        (None, None) => None,
+        _ => return Err("AAB 资源清单和设备批准 BYOS 配置必须同时选择".into()),
+    };
     task_manager.begin(
         &window,
         request.task_id.clone(),
@@ -136,6 +154,7 @@ async fn protect_aab(
         window.clone(),
         request,
         certificate,
+        resource_byos,
         cancel_handle,
         task_manager.inner().clone(),
     )
@@ -241,6 +260,9 @@ async fn protect_apk(
             xop_true_vmp_prefixes: request.xop_true_vmp_prefixes,
             pvm2_required_methods: request.pvm2_required_methods,
             native_vmp_evidence: request.native_vmp_evidence,
+            native_so_force_include: request.native_so_force_include,
+            offline_key_output: request.offline_key_output,
+            protected_resource_manifest: request.protected_resource_manifest,
             protect_route_assets: request.protect_route_assets,
             signing_certificate,
             signed_output: request.signed_output,

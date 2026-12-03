@@ -21,6 +21,7 @@ public class StubApp extends Application {
             "dev.mocika.shield.ORIGINAL_COMPONENT_FACTORY";
 
     private Application realApp;
+    private MemoryRuntimeProfiler startupProfiler;
     private boolean componentFactoryActive;
     private final List<ActivityLifecycleCallbacks> pendingActivityCallbacks = new ArrayList<>();
     private final List<ComponentCallbacks> pendingComponentCallbacks = new ArrayList<>();
@@ -77,11 +78,13 @@ public class StubApp extends Application {
     @Override
     protected void attachBaseContext(Context base) {
         super.attachBaseContext(base);
+        startupProfiler = MemoryRuntimeProfiler.start();
         try {
             MocikaAssets.install(base);
             MocikaPlayDelivery.install(base);
             exemptHiddenApi();
-            RuntimeSecurity.checkEnvironment(base);
+            RuntimeSecurity.checkEnvironment(this);
+            if (startupProfiler != null) startupProfiler.stage("environment", 0, 0);
             ClassLoader loader;
             if (android.os.Build.VERSION.SDK_INT >= 28
                     && base.getClassLoader() instanceof DeferredPayloadClassLoader) {
@@ -89,22 +92,45 @@ public class StubApp extends Application {
                 componentFactoryActive = true;
             } else {
                 // BYOS 的旧系统 Keystore 启动适配需要已 attach 的壳 Application。
-                List<File> dexFiles = Ld.extractDexFiles(this);
-                MocikaAssets.activateNativeOverlay(base);
-                MocikaNativeLibraries.install(base, base.getClassLoader());
-                DexInjector.inject(base, dexFiles);
+                List<File> dexFiles = Ld.prepareDexFiles(this);
+                if (startupProfiler != null) startupProfiler.stage("file_dex", dexFiles.size(), 0);
                 loader = base.getClassLoader();
+                // ponytail: 仅并行一个 SO 准备任务；更细调度需计时证明收益，全部校验汇合后才启动原应用。
+                java.util.concurrent.FutureTask<File> nativePreparation = new java.util.concurrent.FutureTask<>(
+                        () -> {
+                            Ld.initializeEmbeddedRuntime(this);
+                            return MocikaNativeLibraries.prepare(base);
+                        });
+                Thread worker = new Thread(nativePreparation, "shellsmith-native-cache");
+                worker.setDaemon(true);
+                worker.start();
+                try {
+                    DexInjector.inject(base, dexFiles);
+                    if (startupProfiler != null) startupProfiler.stage("file_inject", 0, 0);
+                    File directory = nativePreparation.get();
+                    MocikaAssets.activateNativeOverlay(base);
+                    if (directory != null) MocikaNativeLibraries.prependNativeDirectory(loader, directory);
+                    if (startupProfiler != null) startupProfiler.stage("file_native", 0, 0);
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    throw error;
+                } finally {
+                    nativePreparation.cancel(true);
+                }
                 if (android.os.Build.VERSION.SDK_INT == 28) {
                     componentFactoryActive = MemoryRuntimeBridge.initializeLegacyIfInstalled(
                             base, loader, getOriginalComponentFactory(base));
                 }
             }
             Thread.currentThread().setContextClassLoader(loader);
+            XopVmBridge.installClassLoader(loader);
             // 覆盖安装后 versionCode 变化会让 ARouter 旧缓存失效。必须在任何
             // ContentProvider/宿主 Application.onCreate 之前写入新缓存并注册路由。
             ARouterCompat.prepareARouterRouteMap(this);
+            if (startupProfiler != null) startupProfiler.stage("routes", 0, 0);
             realApp = makeRealApp(loader, base);
             TheRouterCompat.prepare(this);
+            if (startupProfiler != null) startupProfiler.stage("application_attach", 0, 0);
         } catch (Exception e) {
             throw new RuntimeException("init", e);
         }
@@ -118,7 +144,9 @@ public class StubApp extends Application {
         replaceAppReferences(realApp);
         ARouterCompat.prepareARouterRouteMap(this);
         MocikaUi.install(realApp);
+        if (startupProfiler != null) startupProfiler.stage("before_application_create", 0, 0);
         realApp.onCreate();
+        if (startupProfiler != null) startupProfiler.stage("after_application_create", 0, 0);
         if (android.os.Build.VERSION.SDK_INT >= 28
                 && getBaseContext().getClassLoader() instanceof DeferredPayloadClassLoader) {
             try {

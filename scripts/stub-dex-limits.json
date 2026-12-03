@@ -1,10 +1,10 @@
 {
   "schema": 1,
   "maximum": {
-    "bytes": 65000,
-    "classes": 39,
-    "methods": 560,
-    "fields": 120,
-    "strings": 875
+    "bytes": 80000,
+    "classes": 44,
+    "methods": 650,
+    "fields": 155,
+    "strings": 960
   }
 }

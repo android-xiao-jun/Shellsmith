@@ -1,23 +1,30 @@
 package com.yqsh.protector.packer.util;
 
+import java.io.ByteArrayOutputStream;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
+import javax.crypto.spec.ChaCha20ParameterSpec;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Crypto helpers shared by packer and matching native crypto/aes.* / sha256.*.
- * AES-128-GCM for code.bin method bodies; AES-128-CTR (zero IV) for SO sections;
- * HKDF-SHA256 (RFC 5869) for the key ladder (must match native
- * {@code protector::crypto::hkdf_sha256}).
+ * AES-128-GCM for code.bin method bodies and key tables; HKDF-SHA256 (RFC 5869)
+ * for the key ladder; PSO4 SO function regions use per-region HKDF + ChaCha20.
+ * 所有派生编码必须与 {@code shield-stub/src/main/rust/src/native_so.rs} 一致。
  */
 public final class CryptoUtils {
     public static final int AES_KEY_LEN = 16;
     public static final int GCM_NONCE_LEN = 12;
     public static final int GCM_TAG_LEN = 16;
+    /** SO 函数区域使用 ChaCha20，派生密钥固定 32 字节。 */
+    public static final int SO_REGION_KEY_LEN = 32;
+    /** 区域密钥派生域；任何字段变化都必须同步 native_so.rs。 */
+    private static final byte[] SO_REGION_DOMAIN =
+            "mocika-shield/native-so/region/v2".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
     /** SHA-256 / HMAC-SHA256 output length. */
     public static final int SHA256_LEN = 32;
     /** RFC 5869: N = ceil(L / HashLen) must be &lt;= 255. */
@@ -87,6 +94,62 @@ public final class CryptoUtils {
             out[n] = (byte) (in[n] ^ perm[k]);
         }
         return out;
+    }
+
+    /**
+     * PSO4 区域子密钥：HKDF-SHA256(master, info=域 || 库名 || ELF class/machine || 文件偏移/长度)。
+     * <p>
+     * 每次调用只用于一个函数区域，且 ABI（ELF class/machine）与区域位置都进入 info，
+     * 因此不同区域、不同 ABI 不会复用 ChaCha20 密钥流。运行时实现必须与
+     * {@code shield-stub/src/main/rust/src/native_so.rs} 的 {@code derive_region_key} 完全一致。
+     */
+    public static byte[] deriveSoRegionKey(byte[] masterKey, String name, int elfClass, int machine,
+                                           long offset, long size) {
+        if (masterKey == null || masterKey.length != AES_KEY_LEN) {
+            throw new IllegalArgumentException("invalid SO region master key");
+        }
+        if (name == null || name.isEmpty() || name.length() > 255) {
+            throw new IllegalArgumentException("invalid SO region name");
+        }
+        if ((elfClass != 1 && elfClass != 2) || machine < 0 || machine > 0xffff
+                || offset < 0 || size <= 0) {
+            throw new IllegalArgumentException("invalid SO region bounds");
+        }
+        byte[] encodedName = name.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        ByteArrayOutputStream info = new ByteArrayOutputStream(SO_REGION_DOMAIN.length + encodedName.length + 21);
+        info.write(SO_REGION_DOMAIN, 0, SO_REGION_DOMAIN.length);
+        info.write(0);
+        info.write(encodedName, 0, encodedName.length);
+        info.write(elfClass);
+        info.write(machine & 0xff);
+        info.write((machine >>> 8) & 0xff);
+        for (int shift = 0; shift < 64; shift += 8) info.write((int) (offset >>> shift) & 0xff);
+        for (int shift = 0; shift < 64; shift += 8) info.write((int) (size >>> shift) & 0xff);
+        return hkdfSha256(masterKey, null, info.toByteArray(), SO_REGION_KEY_LEN);
+    }
+
+    /**
+     * ChaCha20（RFC 8439，96 位 nonce、32 位计数器）对称加解密。
+     * PSO4 每个区域使用独立派生密钥和全零 nonce，从计数器 0 开始。
+     */
+    public static byte[] chacha20Crypt(byte[] key, byte[] nonce, int counter, byte[] data) {
+        if (key == null || key.length != SO_REGION_KEY_LEN || nonce == null
+                || nonce.length != GCM_NONCE_LEN || data == null || counter < 0) {
+            throw new IllegalArgumentException("invalid ChaCha20 args");
+        }
+        try {
+            Cipher cipher = Cipher.getInstance("ChaCha20");
+            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "ChaCha20"),
+                    new ChaCha20ParameterSpec(nonce, counter));
+            return cipher.doFinal(data);
+        } catch (Exception error) {
+            throw new IllegalStateException("ChaCha20 unavailable", error);
+        }
+    }
+
+    /** 用区域子密钥加密/解密一段函数机器码；nonce 全零，计数器从 0 开始。 */
+    public static byte[] soRegionCrypt(byte[] regionKey, byte[] data) {
+        return chacha20Crypt(regionKey, new byte[GCM_NONCE_LEN], 0, data);
     }
 
     public static String toHex(byte[] data) {

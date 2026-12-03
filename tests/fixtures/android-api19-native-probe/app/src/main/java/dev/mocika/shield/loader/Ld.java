@@ -13,4 +13,5 @@ public final class Ld {
             String optimizedDirectory);
 
     public static native byte[][] q(Context context, byte[] encryptedDex);
+    private static native int aa(Context context, byte[] data, String directory);
 }

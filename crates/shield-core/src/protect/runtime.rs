@@ -28,6 +28,38 @@ pub(crate) fn inject_runtime(
         .abis
         .retain(|abi| !excluded_abis.contains(abi));
 
+    // 归档和外部模块会在原 APK 扫描之后加入库；以当前目录补齐 ABI 与别名冲突集合。
+    if apk_dir.join("lib").exists() {
+        for entry in walkdir::WalkDir::new(apk_dir.join("lib"))
+            .min_depth(2)
+            .max_depth(2)
+            .follow_links(false)
+        {
+            let entry = entry?;
+            if !entry.file_type().is_file() || entry.path().extension().is_none_or(|e| e != "so") {
+                continue;
+            }
+            let abi = entry
+                .path()
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|v| v.to_str())
+                .context("新增 Native ABI 无效")?;
+            anyhow::ensure!(
+                !excluded_abis.iter().any(|excluded| excluded == abi),
+                "新增原生库包含已排除 ABI {abi}，请先裁剪原生归档或外部模块"
+            );
+            original_native.abis.insert(abi.to_string());
+            original_native.file_names.insert(
+                entry
+                    .file_name()
+                    .to_str()
+                    .context("新增 Native 库名无效")?
+                    .to_ascii_lowercase(),
+            );
+        }
+    }
+
     let file = fs::File::open(runtime_resources)?;
     let mut archive = zip::ZipArchive::new(file)?;
     let metadata = read_archive_text(&mut archive, "metadata.json")?;
@@ -44,6 +76,7 @@ pub(crate) fn inject_runtime(
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
         let file_name = file.name()?.to_string();
+        anyhow::ensure!(file.enclosed_name().is_some(), "Runtime 资源包含越界路径");
 
         if file_name == "metadata.json" || file_name.contains("libzstd-jni") {
             continue;
@@ -67,6 +100,13 @@ pub(crate) fn inject_runtime(
         }
 
         let outpath = apk_dir.join(&output_name);
+        if runtime_metadata.native_so_memory
+            && outpath.exists()
+            && (file_name.ends_with("/libmocikafdbootstrap.so")
+                || file_name == "assets/protector/mocika-fd-bootstrap.dex")
+        {
+            anyhow::bail!("原 APK 占用了 SO 内存加载桥资源，拒绝覆盖");
+        }
         if file_name.ends_with('/') {
             fs::create_dir_all(&outpath)?;
         } else {
@@ -135,28 +175,6 @@ pub(crate) fn inject_runtime(
     let payload_len =
         u32::try_from(payload.len()).context("payload 超过 4GiB 上限，无法写入 u32 长度字段")?;
 
-    let original_dex_size = {
-        let header = fs::read(&classes_dex).context("读取 classes.dex header 失败")?;
-        if header.len() < 12 {
-            anyhow::bail!("classes.dex 过短，无法读取 DEX file_size 字段");
-        }
-        u32::from_le_bytes(header[8..12].try_into().unwrap()) as u64
-    };
-    let current_size = fs::metadata(&classes_dex)?.len();
-    if current_size > original_dex_size {
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .open(&classes_dex)
-            .context("打开 classes.dex 裁剪失败")?;
-        file.set_len(original_dex_size)
-            .context("裁剪 classes.dex 到原始 file_size 失败")?;
-        log::warn!(
-            "classes.dex 已有尾部追加数据（当前 {} 字节，原始 {} 字节），已裁剪",
-            current_size,
-            original_dex_size
-        );
-    }
-
     let mut classes_dex_file = fs::OpenOptions::new()
         .append(true)
         .open(&classes_dex)
@@ -206,8 +224,15 @@ pub(crate) struct RuntimeSelection {
     pub(crate) stub_application: String,
     pub(crate) stub_component_factory: Option<String>,
     pub(crate) memory_dex: bool,
+    pub(crate) memory_dex_required: bool,
+    pub(crate) native_so_memory: bool,
+    pub(crate) native_archive_refs: bool,
+    pub(crate) dex_file_streaming: bool,
+    pub(crate) offline_key_provider: bool,
     pub(crate) byos_remote_key: bool,
     pub(crate) byos_auth: Option<crate::ByosAuth>,
+    pub(crate) risk_events_v1: bool,
+    pub(crate) protected_resources_v1: bool,
     pub(crate) xop_pvm2: bool,
     /// 壳运行时支持的最高 PVM2 镜像格式版本；旧资源包为 None。
     pub(crate) xop_pvm2_format: Option<u32>,
@@ -218,6 +243,7 @@ pub(crate) struct RuntimeSelection {
     pub(crate) assets_bridge_method: Option<String>,
     pub(crate) native_so_text: bool,
     pub(crate) native_so_functions: bool,
+    pub(crate) native_so_format: Option<u32>,
 }
 
 pub(crate) fn read_runtime_selection(
@@ -230,6 +256,51 @@ pub(crate) fn read_runtime_selection(
     let content = read_archive_text(&mut archive, "metadata.json")?;
 
     let metadata = RuntimeMetadata::parse(&content)?;
+    if metadata.native_archive_refs {
+        let mut stub = Vec::new();
+        archive
+            .by_name("stub-classes.dex")?
+            .take(16 * 1024 * 1024 + 1)
+            .read_to_end(&mut stub)?;
+        anyhow::ensure!(
+            stub.len() <= 16 * 1024 * 1024
+                && stub
+                    .windows(b"archiveLibrary".len())
+                    .any(|s| s == b"archiveLibrary")
+                && stub
+                    .windows(b"Ldev/mocika/shield/loader/MocikaNativeLibraries;".len())
+                    .any(|s| s == b"Ldev/mocika/shield/loader/MocikaNativeLibraries;"),
+            "原生归档 Runtime 缺少固定加载入口，请重建资源"
+        );
+    }
+    if metadata.native_so_memory {
+        for path in ["assets/protector/mocika-fd-bootstrap.dex".to_string()]
+            .into_iter()
+            .chain(
+                ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"]
+                    .map(|abi| format!("lib/{abi}/libmocikafdbootstrap.so")),
+            )
+        {
+            let mut entry = archive
+                .by_name(&path)
+                .context("SO 内存运行时缺少配套桥资源")?;
+            anyhow::ensure!(
+                entry.size() >= 4 && entry.size() <= 1024 * 1024,
+                "SO 内存加载桥资源大小无效"
+            );
+            let mut magic = [0; 4];
+            entry.read_exact(&mut magic)?;
+            anyhow::ensure!(
+                &magic
+                    == if path.ends_with(".dex") {
+                        b"dex\n"
+                    } else {
+                        b"\x7fELF"
+                    },
+                "SO 内存加载桥资源格式无效"
+            );
+        }
+    }
     if environment_policy == EnvironmentPolicy::Strict && !metadata.environment_policy {
         anyhow::bail!("所选 Runtime 资源不支持严格环境策略，请更新资源包或改用兼容模式");
     }
@@ -240,8 +311,15 @@ pub(crate) fn read_runtime_selection(
         stub_application: metadata.stub_application,
         stub_component_factory: metadata.stub_component_factory,
         memory_dex: metadata.memory_dex,
+        memory_dex_required: metadata.memory_dex_required,
+        native_so_memory: metadata.native_so_memory,
+        native_archive_refs: metadata.native_archive_refs,
+        dex_file_streaming: metadata.dex_file_streaming,
+        offline_key_provider: metadata.offline_key_provider,
         byos_remote_key: metadata.byos_remote_key,
         byos_auth: metadata.byos_auth,
+        risk_events_v1: metadata.risk_events_v1,
+        protected_resources_v1: metadata.protected_resources_v1,
         xop_pvm2: metadata.xop_pvm2,
         xop_pvm2_format: metadata.xop_pvm2_format,
         xop_vm_bridge: metadata.xop_vm_bridge,
@@ -252,6 +330,7 @@ pub(crate) fn read_runtime_selection(
         assets_bridge_method: metadata.assets_bridge_method,
         native_so_text: metadata.native_so_text,
         native_so_functions: metadata.native_so_functions,
+        native_so_format: metadata.native_so_format,
     })
 }
 
@@ -430,6 +509,52 @@ mod tests {
     }
 
     #[test]
+    fn 原生内存资源必须包含完整且合法的加载桥() {
+        let dir = tempfile::tempdir().unwrap();
+        let metadata = r#"{
+            "stub_application":"msk.d","stub_component_factory":"msk.f",
+            "native_library":"libmocikashield.so","native_name_placeholder":"mocikanativeslot",
+            "native_name_length":16,"native_name_scheme":1,"runtime_protocol":4,
+            "cache_schema":1,"environment_policy":true,"memory_dex":true,"memory_dex_min_api":31,
+            "memory_dex_required":true,"min_android_api":31,"native_so_memory":true,
+            "native_so_format":4,"byos_remote_key":true,"byos_auth":"device_approval","byos_fetch_protocol":2
+        }"#;
+        let paths = ["assets/protector/mocika-fd-bootstrap.dex".to_string()]
+            .into_iter()
+            .chain(
+                ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"]
+                    .map(|abi| format!("lib/{abi}/libmocikafdbootstrap.so")),
+            )
+            .collect::<Vec<_>>();
+        for missing in 0..=paths.len() {
+            let resource = dir.path().join(format!("{missing}.zip"));
+            let mut zip = zip::ZipWriter::new(fs::File::create(&resource).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("metadata.json", options).unwrap();
+            zip.write_all(metadata.as_bytes()).unwrap();
+            for (index, path) in paths.iter().enumerate() {
+                if index == missing {
+                    continue;
+                }
+                zip.start_file(path, options).unwrap();
+                zip.write_all(if index == 0 { b"dex\n" } else { b"\x7fELF" })
+                    .unwrap();
+            }
+            zip.finish().unwrap();
+            let result = read_runtime_selection(&resource, EnvironmentPolicy::Compatible, true);
+            assert_eq!(result.is_ok(), missing == paths.len());
+            if result.is_ok() {
+                assert!(
+                    read_runtime_selection(&resource, EnvironmentPolicy::Compatible, false)
+                        .is_err()
+                );
+            }
+        }
+        let resource = write_resources(dir.path(), "empty.zip", metadata);
+        assert!(read_runtime_selection(&resource, EnvironmentPolicy::Compatible, true).is_err());
+    }
+
+    #[test]
     fn 内存候选资源必须显式授权() {
         let dir = tempfile::tempdir().unwrap();
         let resources = dir.path().join("resources-memory.zip");
@@ -465,20 +590,30 @@ mod tests {
 
     #[test]
     fn inject_runtime_rewrites_native_paths_and_stub_placeholder() {
-        verify_injection(false, false);
+        verify_injection(false, false, false);
     }
 
     #[test]
     fn 排除旧架构后注入仍完整且原始包不变() {
-        verify_injection(true, false);
+        verify_injection(true, false, false);
     }
 
     #[test]
     fn 排除旧架构不能掩盖受支持壳库缺失() {
-        verify_injection(true, true);
+        verify_injection(true, true, false);
     }
 
-    fn verify_injection(mixed: bool, missing_runtime: bool) {
+    #[test]
+    fn 归档新增架构必须同时注入对应壳库() {
+        verify_injection(false, false, true);
+    }
+
+    #[test]
+    fn 新增模块不能重新引入已排除架构() {
+        verify_injection(true, false, true);
+    }
+
+    fn verify_injection(mixed: bool, missing_runtime: bool, staged: bool) {
         let dir = tempfile::tempdir().unwrap();
         let apk_dir = dir.path().join("apk");
         fs::create_dir_all(&apk_dir).unwrap();
@@ -491,8 +626,13 @@ mod tests {
             zip.start_file("classes.dex", zip::write::SimpleFileOptions::default())
                 .unwrap();
             zip.write_all(b"dex").unwrap();
-            if mixed {
-                for abi in ["arm64-v8a", "armeabi-v7a", "x86", "x86_64", "mips"] {
+            if mixed || staged {
+                let abis = if mixed {
+                    vec!["arm64-v8a", "armeabi-v7a", "x86", "x86_64", "mips"]
+                } else {
+                    vec!["arm64-v8a"]
+                };
+                for abi in abis {
                     zip.start_file(
                         format!("lib/{abi}/libbusiness.so"),
                         zip::write::SimpleFileOptions::default(),
@@ -516,6 +656,15 @@ mod tests {
             vec![]
         };
         super::super::abi_filter::remove_excluded(&apk_dir, &excluded).unwrap();
+        if staged {
+            let abi = if mixed { "mips" } else { "x86_64" };
+            fs::create_dir_all(apk_dir.join("lib").join(abi)).unwrap();
+            fs::write(
+                apk_dir.join("lib").join(abi).join("libarchived.so"),
+                b"archived",
+            )
+            .unwrap();
+        }
 
         let resources = dir.path().join("resources.zip");
         {
@@ -535,10 +684,15 @@ mod tests {
             }"#;
             zip.start_file("metadata.json", options).unwrap();
             zip.write_all(metadata.as_bytes()).unwrap();
-            let mut dex = vec![0u8; 96];
+            let mut dex = vec![0u8; 116];
             dex[0..8].copy_from_slice(b"dex\n035\0");
-            dex[32..36].copy_from_slice(&(96u32).to_le_bytes());
-            dex[48..64].copy_from_slice(b"mocikanativeslot");
+            dex[56..60].copy_from_slice(&1u32.to_le_bytes());
+            dex[60..64].copy_from_slice(&112u32.to_le_bytes());
+            dex[112..116].copy_from_slice(&116u32.to_le_bytes());
+            dex.push(16);
+            dex.extend_from_slice(b"mocikanativeslot\0");
+            let size = dex.len() as u32;
+            dex[32..36].copy_from_slice(&size.to_le_bytes());
             zip.start_file("stub-classes.dex", options).unwrap();
             zip.write_all(&dex).unwrap();
             for abi in ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"] {
@@ -554,6 +708,10 @@ mod tests {
 
         let result = inject_runtime(&apk_dir, &resources, &original_apk, &excluded);
         assert_eq!(fs::read(&original_apk).unwrap(), original_bytes);
+        if mixed && staged {
+            assert!(result.unwrap_err().to_string().contains("已排除 ABI"));
+            return;
+        }
         assert!(!apk_dir.join("lib/mips").exists());
         if missing_runtime {
             assert!(result
@@ -563,9 +721,13 @@ mod tests {
             return;
         }
         let injected = result.unwrap();
-        assert_eq!(injected.injected_abis.len(), 4);
+        assert_eq!(injected.injected_abis.len(), if staged { 2 } else { 4 });
         assert!(!apk_dir.join("metadata.json").exists());
         for abi in ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"] {
+            if staged && abi != "arm64-v8a" && abi != "x86_64" {
+                assert!(!injected.injected_abis.contains(abi));
+                continue;
+            }
             if mixed {
                 assert_eq!(
                     fs::read(apk_dir.join("lib").join(abi).join("libbusiness.so")).unwrap(),

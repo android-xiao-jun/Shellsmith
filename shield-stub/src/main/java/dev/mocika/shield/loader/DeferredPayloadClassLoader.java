@@ -21,6 +21,26 @@ final class DeferredPayloadClassLoader extends ClassLoader {
         return delegate != null;
     }
 
+    ClassLoader payloadLoader() {
+        return delegate;
+    }
+
+    @Override protected Class<?> loadClass(String name, boolean resolve)
+            throws ClassNotFoundException {
+        Class<?> loaded = findLoadedClass(name);
+        if (loaded != null) {
+            if (resolve) resolveClass(loaded);
+            return loaded;
+        }
+        ClassLoader current = delegate;
+        if (current != null && (current == getParent() || current.getParent() == getParent())) {
+            Class<?> type = current.loadClass(name);
+            if (resolve) resolveClass(type);
+            return type;
+        }
+        return super.loadClass(name, resolve);
+    }
+
     @Override
     protected Class<?> findClass(String name) throws ClassNotFoundException {
         ClassLoader current = delegate;

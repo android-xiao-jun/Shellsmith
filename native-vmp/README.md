@@ -4,10 +4,10 @@
 翻译成自定义寄存器字节码，并把原函数体替换为 `mocika_vmp_exec_i64` 解释器入口。
 产物包含 `.mocika.vmp` 段；原函数的基本块和受支持标量运算不再作为原生控制流保留。
 
-它与 APK 后处理阶段的 PSO2 不同：PSO2 只能对已编译 ELF 的安全函数区域做认证静态
+它与 APK 后处理阶段的 PSO4 不同：PSO4 只能对已编译 ELF 的安全函数区域做认证静态
 加密；Native VMP 必须在业务 Native 源码/bitcode 构建阶段接入。两者可以叠加，先在
 业务 CMake 中执行 VMP，再让 `shield protect/protect-aab --profile strict` 对最终 `.so`
-执行 PSO2。
+执行 PSO4。安装包内 SO 的操作入口与限制见 [SO 加固指南](../docs/native-so.md)。
 
 ## 当前契约
 
@@ -158,7 +158,7 @@ python3 native-vmp/cmake/mocika_vmp_evidence.py verify \
 ```
 
 APK 的条目通常为 `lib/<abi>/<库名>.so`。重复/缺失条目、ABI 不符或加载内容变化均拒绝。
-单库核验预算为 512 MiB，报告为 16 MiB。PSO2 会改写 ELF 加载内容，因此须在 PSO2
+单库核验预算为 512 MiB，报告为 16 MiB。PSO4 会改写 ELF 加载内容，因此须在 PSO4
 加密前核验并保存 Native 构建记录；独立 SDK 验证器不会把加密后的不同字节认成同一库。
 
 这些是本地构建记录，依赖可信工具链和报告，不是签名证明或对恶意编译器的防护。
@@ -187,12 +187,13 @@ shield protect --input input.apk --output protected.apk \
 `protect-aab --engine mocika` 接受同一参数，保留原有 AAB 工具、签名与多模块保护要求。
 CLI 的 APK 配置可在 `[protect]` 中设置 `native_vmp_evidence`，相对路径基于配置文件目录。
 GUI 的 APK 与 AAB 加固页均可选择“Native 构建证据清单（可选）”。只核验 Native 证据时无需
-额外选择 Java/Kotlin 方法；叠加 PSO2 仍沿用 strict + PVM2 的既有配置。
+额外选择 Java/Kotlin 方法；叠加 PSO4 仍沿用 strict + PVM2 的既有配置。
 
 成功后输出旁的 `.protection.json` 包含 `native_vmp` 数组，每项记录精确模块条目、输入/
-输出库摘要、原始构建报告及其摘要。库未改写时标为 `unchanged`；PSO2 改写时，Packer
+输出库摘要、原始构建报告及其摘要。库未改写时标为 `unchanged`；PSO4 改写时，Packer
 重新读取落盘 ELF 的函数范围并解密，完整还原字节必须与输入一致，才可记为
 `pso2_roundtrip_verified`，同时绑定运行时密钥表摘要。报告不含该密钥表本身或密钥明文。
+`pso2_roundtrip_verified` 是保留的报告状态名称，不能据此判断当前密文协议为 PSO2；新严格产物使用 PSO4。
 最终 APK 打包、AAB 重组以及 Shellsmith 签名均重新比对库和密钥表，再绑定最终文件摘要。
 无 PVM2 时报告中的 PVM2 版本为 0、方法列表为空，不产生 Java/Kotlin 覆盖率保证。
 

@@ -182,16 +182,28 @@ public final class ApkRecoveryCheck {
             if (entry == null) return restored;
             if (entry.getSize() < 32 || entry.getSize() > 1024 * 1024) throw new IllegalArgumentException("SO 密钥表长度无效");
             ByteBuffer table = buffer(zip.getInputStream(entry).readAllBytes());
-            if (!Arrays.equals(take(table, 4), new byte[]{'P','S','O','2'})) throw new IllegalArgumentException("仅检查 PSO2");
+            byte[] format = take(table, 4);
+            boolean pso4 = Arrays.equals(format, new byte[]{'P','S','O','4'});
+            boolean integrity = pso4 || Arrays.equals(format, new byte[]{'P','S','O','3'});
+            if (!integrity && !Arrays.equals(format, new byte[]{'P','S','O','2'})) throw new IllegalArgumentException("SO 密钥表格式无效");
             byte[] key = derive(cert, ikm, "mocika-shield/native-so/v1".getBytes(StandardCharsets.UTF_8), 16);
             ByteBuffer keys = buffer(decrypt(key, take(table, 12), take(table, table.remaining()), true));
+            if (integrity && !Arrays.equals(take(keys, 4), format)) throw new IllegalArgumentException("SO 认证格式不一致");
             int count = keys.getInt();
             if (count < 1 || count > 10000) throw new IllegalArgumentException("SO 条目数量无效");
             Map<String, byte[]> mapping = new HashMap<>();
+            Map<String, java.util.Set<String>> allowed = new HashMap<>();
             for (int i = 0; i < count; i++) {
                 String name = new String(take(keys, u16(keys)), StandardCharsets.UTF_8);
-                if (!name.matches("[A-Za-z0-9_.-]+\\.so") || mapping.put(name, take(keys, 16)) != null)
+                if (!name.matches("[A-Za-z0-9_.+\\-]+\\.so") || mapping.put(name, take(keys, 16)) != null)
                     throw new IllegalArgumentException("SO 名称无效或重复");
+                if (integrity) {
+                    int hashes = u16(keys);
+                    if (hashes < 1 || hashes > 64) throw new IllegalArgumentException("SO 摘要数量无效");
+                    java.util.Set<String> values = new java.util.HashSet<>();
+                    for (int index = 0; index < hashes; index++) values.add(HexFormat.of().formatHex(take(keys, 32)));
+                    allowed.put(name, values);
+                }
             }
             if (keys.hasRemaining()) throw new IllegalArgumentException("SO 密钥表尾部残留");
             var ranges = BusinessSoProtector.class.getDeclaredMethod("readFunctionRanges", java.io.File.class);
@@ -199,16 +211,32 @@ public final class ApkRecoveryCheck {
             for (var item : java.util.Collections.list(zip.entries())) {
                 String name = item.getName(), basename = name.substring(name.lastIndexOf('/') + 1);
                 if (!name.startsWith("lib/") || !mapping.containsKey(basename)) continue;
-                if (!name.matches("lib/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+\\.so") || item.getSize() > 256L * 1024 * 1024)
+                if (!name.matches("lib/[A-Za-z0-9_-]+/[A-Za-z0-9_.+\\-]+\\.so") || item.getSize() > 256L * 1024 * 1024)
                     throw new IllegalArgumentException("SO 路径或长度无效");
                 Path file = root.resolve(name); Files.createDirectories(file.getParent());
                 if (Files.exists(file)) throw new IllegalArgumentException("重复 SO 文件");
                 byte[] bytes = zip.getInputStream(item).readAllBytes(); Files.write(file, bytes);
+                if (integrity && !allowed.get(basename).contains(hash(bytes))) throw new IllegalArgumentException("SO 密文摘要不一致");
+                int elfClass = bytes[4] & 0xff;
+                int machine = (bytes[18] & 0xff) | ((bytes[19] & 0xff) << 8);
                 for (Object range : (java.util.List<?>) ranges.invoke(null, file.toFile())) {
                     var offset = range.getClass().getDeclaredField("offset"); offset.setAccessible(true);
                     var size = range.getClass().getDeclaredField("size"); size.setAccessible(true);
                     int start = Math.toIntExact(offset.getLong(range)), length = size.getInt(range);
-                    byte[] plain = com.yqsh.protector.packer.util.CryptoUtils.rc4Crypt(mapping.get(basename), Arrays.copyOfRange(bytes, start, start + length));
+                    byte[] plain;
+                    if (pso4) {
+                        byte[] regionKey = com.yqsh.protector.packer.util.CryptoUtils.deriveSoRegionKey(
+                                mapping.get(basename), basename, elfClass, machine, start, length);
+                        try {
+                            plain = com.yqsh.protector.packer.util.CryptoUtils.soRegionCrypt(
+                                    regionKey, Arrays.copyOfRange(bytes, start, start + length));
+                        } finally {
+                            Arrays.fill(regionKey, (byte) 0);
+                        }
+                    } else {
+                        plain = com.yqsh.protector.packer.util.CryptoUtils.rc4Crypt(
+                                mapping.get(basename), Arrays.copyOfRange(bytes, start, start + length));
+                    }
                     System.arraycopy(plain, 0, bytes, start, length); Arrays.fill(plain, (byte) 0);
                 }
                 Files.write(file, bytes); restored.put(name, hash(bytes));

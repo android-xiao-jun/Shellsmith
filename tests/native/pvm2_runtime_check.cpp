@@ -88,7 +88,8 @@ static void check_aes_vectors(const std::string& directory) {
 
 int main(int argc, char** argv) {
     assert(crypto::aes_self_test());
-    if (argc > 1 && std::string(argv[1]) != "block-before-init") check_aes_vectors(argv[1]);
+    const bool block_test = argc > 1 && std::string(argv[1]).starts_with("block-");
+    if (argc > 1 && !block_test) check_aes_vectors(argv[1]);
     uint8_t key[16]{};
     uint8_t boundary[32]; memset(boundary, 0xa5, sizeof(boundary));
     size_t written = 123;
@@ -99,8 +100,9 @@ int main(int argc, char** argv) {
     assert(written == 123 && std::all_of(std::begin(boundary), std::end(boundary), [](uint8_t c) { return c == 0xa5; }));
     const auto plain = image();
     std::vector<uint8_t> code;
-    u16(code, 4); u16(code, 1); u32(code, 8); u32(code, 2); u16(code, argc > 1 && std::string(argv[1]) != "block-before-init" ? 189 : 98);
-    for (int i = 0; i < (argc > 1 && std::string(argv[1]) != "block-before-init" ? 189 : 98); i++) {
+    const int method_count = argc > 1 && !block_test ? 189 : 98;
+    u16(code, 4); u16(code, 1); u32(code, 8); u32(code, 2); u16(code, method_count);
+    for (int i = 0; i < method_count; i++) {
         auto bytes = plain;
         if (i >= 98) {
             std::ifstream input(std::string(argv[1]) + "/image" + std::to_string(i - 98) + ".bin", std::ios::binary);
@@ -137,6 +139,17 @@ int main(int argc, char** argv) {
         assert(runtime_state().config.insns_aes_key.empty());
     }
     assert(mocika_xop_pvm2_init(code.data(), code.size(), key, 16));
+    if (block_test) {
+        mocika_xop_pvm2_block();
+        assert(runtime_state().config.insns_aes_key.empty());
+        assert(!mocika_xop_pvm2_init(code.data(), code.size(), key, 16));
+        mocika_xop_pvm2_block();
+        assert(runtime_state().config.insns_aes_key.empty());
+        puts("无在途方法时撤销擦除密钥且不可重入解锁：通过");
+        for (auto& dex : runtime_state().code_map) for (auto& entry : dex.second) delete entry.second;
+        runtime_state().code_map.clear();
+        return 0;
+    }
     auto& items = runtime_state().code_map.at(2);
     CodeItem* first = items.at(0);
     {
@@ -147,6 +160,7 @@ int main(int argc, char** argv) {
         assert(first->parsed_vm->code[0] == OP_CONST);
         clear_true_vmp_lru();
         assert(true_vmp_cache_stats().pins == 2);
+        assert(runtime_state().config.insns_aes_key.size() == 16);
         assert(mocika_xop_pvm2_init(code.data(), code.size(), key, 16));
         auto changed = code; changed.back() ^= 1;
         assert(!mocika_xop_pvm2_init(changed.data(), changed.size(), key, 16));
@@ -530,21 +544,31 @@ int main(int argc, char** argv) {
     }
     assert(!interpret(env, 2, 96, nullptr) && env->ExceptionCheck()); env->ExceptionClear();
 
-    std::barrier sync(2);
-    std::thread executing([&] {
-        VmpUsePin pin; assert(acquire_vmp(first, pin));
-        sync.arrive_and_wait(); sync.arrive_and_wait();
-        assert(first->parsed_vm && first->parsed_vm->code[2] == 42);
-        VmpUsePin refused; assert(!acquire_vmp(first, refused));
-    });
-    sync.arrive_and_wait();
-    mocika_xop_pvm2_block();
-    assert(true_vmp_cache_stats().pins == 1);
-    assert(!mocika_xop_pvm2_init(code.data(), code.size(), key, 16));
-    assert(!interpret(env, 2, 0, nullptr) && env->ExceptionCheck()); env->ExceptionClear();
-    sync.arrive_and_wait(); executing.join();
+    {
+        VmpUsePin other_method;
+        assert(acquire_vmp(required, other_method));
+        std::barrier sync(2);
+        std::thread executing([&] {
+            VmpUsePin pin; assert(acquire_vmp(first, pin));
+            sync.arrive_and_wait(); sync.arrive_and_wait();
+            assert(first->parsed_vm && first->parsed_vm->code[2] == 42);
+            VmpUsePin refused; assert(!acquire_vmp(first, refused));
+        });
+        sync.arrive_and_wait();
+        mocika_xop_pvm2_block();
+        assert(true_vmp_cache_stats().pins == 2);
+        assert(runtime_state().config.insns_aes_key.size() == 16);
+        assert(!mocika_xop_pvm2_init(code.data(), code.size(), key, 16));
+        assert(!interpret(env, 2, 0, nullptr) && env->ExceptionCheck()); env->ExceptionClear();
+        sync.arrive_and_wait(); executing.join();
+        assert(true_vmp_cache_stats().pins == 1);
+        assert(runtime_state().config.insns_aes_key.size() == 16);
+    }
     auto stats = true_vmp_cache_stats();
     assert(stats.images == 0 && stats.bytes == 0 && stats.pins == 0);
+    assert(runtime_state().config.insns_aes_key.empty());
+    mocika_xop_pvm2_block();
+    assert(!mocika_xop_pvm2_init(code.data(), code.size(), key, 16));
     for (auto& pair : items) assert(!pair.second->parsed_vm && pair.second->vm_image.capacity() == 0);
     printf("认证/解析失败、递归、8 线程竞争、字节预算、JNI 执行、必保方法正常/异常/并发退出清理、阻断清理：通过；缓存峰值 %zu 字节（包含大方法压力样本）\n", stats.peak_bytes);
     assert(jvm->DestroyJavaVM() == JNI_OK);

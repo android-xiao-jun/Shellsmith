@@ -4,6 +4,7 @@ import android.content.Context;
 import android.os.Build;
 
 import dalvik.system.DexClassLoader;
+import dalvik.system.InMemoryDexClassLoader;
 
 import java.io.File;
 import java.io.IOException;
@@ -11,6 +12,7 @@ import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -18,6 +20,27 @@ import java.util.List;
 final class DexInjector {
 
     private DexInjector() {}
+
+    /** 公开加载器优先向业务加载器解析，后台校验复用业务类与上下文。 */
+    static void injectMemory(ClassLoader loader, ByteBuffer[] buffers) throws Exception {
+        synchronized (loader) {
+            Object pathList = findField(loader.getClass(), "pathList").get(loader);
+            Field field = findField(pathList.getClass(), "dexElements");
+            if (Array.getLength(field.get(pathList)) != 0 || buffers.length == 0) {
+                throw new SecurityException("D04");
+            }
+            ClassLoader source = new InMemoryDexClassLoader(buffers, loader);
+            Object sourcePathList = findField(source.getClass(), "pathList").get(source);
+            Object errors = findField(sourcePathList.getClass(), "dexElementsSuppressedExceptions")
+                    .get(sourcePathList);
+            Object result = field.get(sourcePathList);
+            if ((errors != null && Array.getLength(errors) != 0)
+                    || result == null || Array.getLength(result) == 0) {
+                throw new SecurityException("D05");
+            }
+            field.set(pathList, result);
+        }
+    }
 
     static void inject(Context context, List<File> dexFiles) throws Exception {
         inject(context, context.getClassLoader(), dexFiles);
@@ -78,6 +101,7 @@ final class DexInjector {
 
     private static void injectWithAddDexPath(ClassLoader classLoader, List<File> dexFiles,
                                               File optimizedDirectory) throws Exception {
+        if (dexFiles.isEmpty()) return;
         String[] dexPaths = new String[dexFiles.size()];
         for (int i = 0; i < dexFiles.size(); i++) {
             dexPaths[i] = dexFiles.get(i).getAbsolutePath();
@@ -91,9 +115,7 @@ final class DexInjector {
         Field elementsField = findField(pathList.getClass(), "dexElements");
         int oldLength = ((Object[]) elementsField.get(pathList)).length;
         Method addDexPath = findMethod(pathList.getClass(), "addDexPath", String.class, File.class);
-        for (File dexFile : dexFiles) {
-            addDexPath.invoke(pathList, dexFile.getAbsolutePath(), optimizedDirectory);
-        }
+        addDexPath.invoke(pathList, android.text.TextUtils.join(File.pathSeparator, dexPaths), optimizedDirectory);
         moveAppendedElementsToFront(pathList, elementsField, oldLength);
     }
 

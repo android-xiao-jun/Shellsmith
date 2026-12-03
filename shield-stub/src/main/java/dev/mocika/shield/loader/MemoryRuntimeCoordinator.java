@@ -22,13 +22,15 @@ final class MemoryRuntimeCoordinator {
     static synchronized ClassLoader initialize(Context context, ClassLoader defaultLoader)
             throws Exception {
         if (activeAttempt != null) return activeAttempt.loader;
+        PayloadDescriptor payload = payloadDescriptor(context);
+        if (payload.required) DexCache.clear(context);
         if (!usesMemory(android.os.Build.VERSION.SDK_INT)) {
+            if (payload.required) throw new SecurityException("R16");
             List<File> dexFiles = Ld.extractDexFiles(context);
             DexInjector.inject(context, defaultLoader, dexFiles);
             return defaultLoader;
         }
         MemoryRuntimeProfiler profiler = MemoryRuntimeProfiler.start();
-        PayloadDescriptor payload = payloadDescriptor(context);
         MemoryBudgetDecider.Decision budget = MemoryBudgetDecider.decide(
                 AndroidMemoryBudget.capture(context, payload.dexBytes));
         RecoveryStateStore store = new RecoveryStateStore(
@@ -37,7 +39,7 @@ final class MemoryRuntimeCoordinator {
         RecoveryStateMachine.Previous previous = record == null ? null
                 : new RecoveryStateMachine.Previous(record.identity, record.state);
         RecoveryStateMachine.Plan plan = RecoveryStateMachine.begin(
-                payload.identity, previous, budget.allowed);
+                payload.identity, previous, budget.allowed, payload.required);
         RecoveryStateMachine.Mode mode = RecoveryStateMachine.mode(plan);
         store.write(payload.identity, RecoveryStateMachine.pending(mode));
         if (profiler != null) profiler.stage("state_ready", 0, 0);
@@ -83,16 +85,19 @@ final class MemoryRuntimeCoordinator {
         } catch (Exception error) {
             dexBytes = 0;
         }
-        return new PayloadDescriptor(identity, dexBytes);
+        return new PayloadDescriptor(identity, dexBytes,
+                metadata.getBoolean("dev.mocika.shield.MEMORY_DEX_REQUIRED", false));
     }
 
     private static final class PayloadDescriptor {
         final String identity;
         final long dexBytes;
+        final boolean required;
 
-        PayloadDescriptor(String identity, long dexBytes) {
+        PayloadDescriptor(String identity, long dexBytes, boolean required) {
             this.identity = identity;
             this.dexBytes = dexBytes;
+            this.required = required;
         }
     }
 

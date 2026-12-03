@@ -7,6 +7,119 @@ mod bin_loader;
 mod crypto;
 
 #[test]
+fn 独立运行时复用认证协议且不能冒充完整_dex_载荷() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("xop-pvm2.bin");
+    std::fs::write(&input, b"runtime-code").unwrap();
+    let cert = "A".repeat(64);
+    let key = [9; 32];
+    for byos in [None, Some(("runtime-token", "https://keys.example/app"))] {
+        for layers in 1..=3 {
+            let output = dir.path().join("runtime.bin");
+            crate::dex_packer::pack_runtime_sidecar(&input, &output, &key, &cert, byos, layers)
+                .unwrap();
+            let bytes = std::fs::read(&output).unwrap();
+            let fetch = |_: &str, _: &str, _: &str| Ok(key.to_vec());
+            let restored = bin_loader::parse_xop_pvm2_payload_with_fetch(
+                &mut bytes.clone(),
+                cert.as_bytes(),
+                fetch,
+            )
+            .unwrap();
+            assert_eq!(restored.1.unwrap().0, b"runtime-code");
+            assert_eq!(
+                *restored.2,
+                crypto::derive_assets_pas2_key(&key, cert.as_bytes())
+            );
+            assert_eq!(
+                *restored.3,
+                crypto::derive_native_so_key(&key, cert.as_bytes())
+            );
+            assert!(bin_loader::parse_and_decompress_payload_with_fetch(
+                &bytes,
+                cert.as_bytes(),
+                fetch
+            )
+            .is_err());
+            assert!(bin_loader::parse_xop_pvm2_payload_with_fetch(
+                &mut bytes.clone(),
+                b"WRONG",
+                fetch
+            )
+            .is_err());
+            let mut bad = bytes.clone();
+            *bad.last_mut().unwrap() ^= 1;
+            assert!(bin_loader::parse_xop_pvm2_payload_with_fetch(
+                &mut bad,
+                cert.as_bytes(),
+                fetch
+            )
+            .is_err());
+            if byos.is_some() {
+                assert!(!bytes.windows(key.len()).any(|value| value == key));
+                assert!(bin_loader::parse_xop_pvm2_payload(&bytes, cert.as_bytes()).is_err());
+            }
+            crate::dex_packer::pack_runtime_sidecar(&input, &output, &key, &cert, byos, layers)
+                .unwrap();
+            assert_ne!(
+                bytes,
+                std::fs::read(&output).unwrap(),
+                "两次封装不能复用 nonce"
+            );
+        }
+    }
+    let apk = dir.path().join("apk");
+    std::fs::create_dir(&apk).unwrap();
+    let mut dex = vec![0; 112];
+    dex[..8].copy_from_slice(b"dex\n035\0");
+    dex[32..36].copy_from_slice(&112u32.to_le_bytes());
+    dex[36..40].copy_from_slice(&112u32.to_le_bytes());
+    dex[40..44].copy_from_slice(&0x12345678u32.to_le_bytes());
+    std::fs::write(apk.join("classes.dex"), &dex).unwrap();
+    std::fs::write(apk.join("xop-pvm2.bin"), b"runtime-code").unwrap();
+    std::fs::write(
+        apk.join("AndroidManifest.xml"),
+        "<manifest><application></application></manifest>",
+    )
+    .unwrap();
+    let identity = crate::protect::dex::process_dex(
+        &apk,
+        &cert,
+        &key,
+        1,
+        Some(("token", "https://keys.example/app")),
+        false,
+        false,
+    )
+    .unwrap();
+    let runtime = std::fs::read(apk.join(crate::dex_packer::RUNTIME_SIDECAR_PATH)).unwrap();
+    assert_eq!(&runtime[..4], b"MSHD");
+    assert_eq!(
+        u32::from_le_bytes(runtime[4..8].try_into().unwrap()) as usize,
+        runtime.len() - 8
+    );
+    crate::protect::manifest::add_cache_identity(&apk, &identity).unwrap();
+    let manifest = std::fs::read_to_string(apk.join("AndroidManifest.xml")).unwrap();
+    assert!(manifest.contains(&format!(
+        "CACHE_RUNTIME_SHA256\" android:value=\"{:x}\"",
+        Sha256::digest(&runtime)
+    )));
+    assert!(crate::protect::manifest::add_cache_identity(&apk, &identity).is_err());
+    let collision = dir.path().join("collision");
+    std::fs::create_dir_all(collision.join("assets/protector")).unwrap();
+    std::fs::write(collision.join("classes.dex"), dex).unwrap();
+    std::fs::write(
+        collision.join(crate::dex_packer::RUNTIME_SIDECAR_PATH),
+        b"occupied",
+    )
+    .unwrap();
+    assert!(
+        crate::protect::dex::process_dex(&collision, &cert, &key, 1, None, false, false).is_err()
+    );
+}
+
+#[test]
 fn v7_requires_external_key_and_authenticates_header_and_payload() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("input");
@@ -59,10 +172,52 @@ fn v7_requires_external_key_and_authenticates_header_and_payload() {
         let decoded =
             bin_loader::parse_and_decompress_payload_with_fetch(&data, cert.as_bytes(), fetch)
                 .unwrap();
-        assert_eq!(decoded.dex_files, [b"authorized-test-dex".to_vec()]);
+        assert_eq!(*decoded.dex_files, [b"authorized-test-dex".to_vec()]);
         assert_eq!(decoded.xop_pvm2.as_ref().unwrap().0, b"test-sidecar");
-        let cache =
-            bin_loader::parse_xop_pvm2_payload_with_fetch(&data, cert.as_bytes(), fetch).unwrap();
+        let mut seen = Vec::new();
+        let streamed = bin_loader::visit_payload_with_fetch(
+            &mut data.clone(),
+            cert.as_bytes(),
+            fetch,
+            true,
+            |index, bytes| {
+                seen.push((index, bytes.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, [(0, b"authorized-test-dex".to_vec())]);
+        assert!(streamed.dex_files.is_empty());
+        assert_eq!(streamed.xop_pvm2, decoded.xop_pvm2);
+        let mut tampered = data.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        let mut calls = 0;
+        assert!(bin_loader::visit_payload_with_fetch(
+            &mut tampered,
+            cert.as_bytes(),
+            fetch,
+            true,
+            |_, _| {
+                calls += 1;
+                Ok(())
+            }
+        )
+        .is_err());
+        assert_eq!(calls, 0, "认证失败不得向输出目录交付任何 DEX");
+        assert!(bin_loader::visit_payload_with_fetch(
+            &mut data.clone(),
+            cert.as_bytes(),
+            fetch,
+            true,
+            |_, _| { Err("模拟磁盘写入失败".into()) }
+        )
+        .is_err());
+        let cache = bin_loader::parse_xop_pvm2_payload_with_fetch(
+            &mut data.clone(),
+            cert.as_bytes(),
+            fetch,
+        )
+        .unwrap();
         assert_eq!(cache.1, decoded.xop_pvm2);
         assert_eq!(cache.2, decoded.assets_pas2_key);
         assert_eq!(cache.3, decoded.native_so_key);
@@ -128,11 +283,12 @@ fn v7_cache_without_pvm2_still_requires_a_key() {
     .unwrap();
     let bytes = std::fs::read(output).unwrap();
     assert!(bin_loader::parse_xop_pvm2_payload(&bytes, cert.as_bytes()).is_err());
-    let decoded =
-        bin_loader::parse_xop_pvm2_payload_with_fetch(&bytes, cert.as_bytes(), |_, _, _| {
-            Ok(vec![8; 32])
-        })
-        .unwrap();
+    let decoded = bin_loader::parse_xop_pvm2_payload_with_fetch(
+        &mut bytes.clone(),
+        cert.as_bytes(),
+        |_, _, _| Ok(vec![8; 32]),
+    )
+    .unwrap();
     assert!(decoded.1.is_none());
 }
 

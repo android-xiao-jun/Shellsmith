@@ -13,6 +13,14 @@ final class RecoveryStateMachine {
 
     private RecoveryStateMachine() {}
 
+    static Plan begin(String identity, Previous previous, boolean memoryAllowed, boolean required) {
+        Plan plan = begin(identity, previous, memoryAllowed);
+        // 取钥断网或启动中断后仍只重试内存，不能永久锁死为文件回退状态。
+        if (required && memoryAllowed && plan == Plan.FILE_RECOVERY) return Plan.MEMORY;
+        if (required && plan != Plan.MEMORY) throw new SecurityException("R16");
+        return plan;
+    }
+
     static Plan begin(String identity, Previous previous, boolean memoryAllowed) {
         if (previous == null || !identity.equals(previous.identity)) {
             return memoryAllowed ? Plan.MEMORY : Plan.FILE_BUDGET;

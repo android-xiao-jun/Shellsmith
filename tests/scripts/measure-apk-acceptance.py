@@ -36,11 +36,31 @@ def launch_time(text, component):
     return value
 
 
+def interactive_state(adb):
+    power = adb('shell', 'dumpsys', 'power', timeout=10)
+    policy = adb('shell', 'dumpsys', 'window', 'policy', timeout=10)
+    awake = re.search(r'\bmWakefulness=(\w+)', power)
+    keyguard = re.search(r'\bKeyguardServiceDelegate\s+showing=(true|false)\b', policy)
+    if not awake or awake[1] != 'Awake' or not keyguard or keyguard[1] != 'false':
+        raise ValueError('屏幕未明确亮起并解锁，禁止计入前台启动性能样本')
+    return {'wakefulness': awake[1], 'keyguard_showing': False}
+
+
+def foreground_package(adb):
+    raw = adb('shell', 'dumpsys', 'activity', 'activities', timeout=10)
+    packages = set(re.findall(r'(?:topResumedActivity=|mResumedActivity:)\s*ActivityRecord\{[^\n]*?\bu\d+\s+([^\s/]+)/', raw))
+    if len(packages) != 1:
+        raise ValueError('无法唯一确认前台应用，禁止计入启动性能样本')
+    return packages.pop()
+
+
 def capture_failure(adb, package, entry, save):
     entry['captured_at'] = datetime.now(timezone.utc).isoformat()
     save()
     # ponytail: 只保留末尾 400 条指定标签日志；长时间挂起需另行持续采集，不能据此排除未捕获的故障。
-    for name, command in [('exit_info', ('shell', 'dumpsys', 'activity', 'exit-info', package)),
+    for name, command in [('power_state', ('shell', 'dumpsys', 'power')),
+                          ('window_policy', ('shell', 'dumpsys', 'window', 'policy')),
+                          ('exit_info', ('shell', 'dumpsys', 'activity', 'exit-info', package)),
                           ('logcat', ('logcat', '-d', '-t', '400', '-v', 'threadtime',
                                       'ActivityManager:I', 'AndroidRuntime:E', 'libc:F', 'DEBUG:F', '*:S')),
                           ('crash_logcat', ('logcat', '-b', 'crash', '-d', '-t', '100', '-v', 'threadtime')),
@@ -71,8 +91,13 @@ def launch_once(adb, component, report, save, **identity):
     report.setdefault('launches', []).append(entry)
     save()
     try:
+        entry['display_before'] = interactive_state(adb)
         raw = adb('shell', 'am', 'start', '-W', '-n', component)
         elapsed = launch_time(raw, component)
+        entry['display_after'] = interactive_state(adb)
+        entry['foreground_after'] = foreground_package(adb)
+        if entry['foreground_after'] != component.split('/', 1)[0]:
+            raise ValueError('其他应用抢占前台，禁止计入启动性能样本')
         entry.update(status='measured', launch_ms=elapsed, raw_launch=raw)
         save()
         return elapsed, raw
@@ -99,6 +124,31 @@ def summary(rows):
 def self_test():
     component = 'dev.test.shieldtest/dev.test.Main'
     good = f'Status: ok\nLaunchState: COLD\nActivity: {component}\nTotalTime: 321\n'
+    power = 'mWakefulness=Awake\n'
+    policy = 'KeyguardServiceDelegate\n  showing=false\n'
+    def display_output(command):
+        return {('shell', 'dumpsys', 'power'): power,
+                ('shell', 'dumpsys', 'window', 'policy'): policy,
+                ('shell', 'dumpsys', 'activity', 'activities'): 'topResumedActivity=ActivityRecord{abc u0 dev.test.shieldtest/.Main t1}'}.get(command)
+    for bad in ('', 'topResumedActivity=ActivityRecord{abc u0 other.app/.Main t1}'):
+        report = {'invalid_starts': []}
+        def wrong_foreground(*command, **kwargs):
+            return bad if command == ('shell', 'dumpsys', 'activity', 'activities') else display_output(command) or good
+        try:
+            launch_once(wrong_foreground, component, report, lambda: None)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('未知或其他应用前台仍计为通过')
+        assert len(report['invalid_starts']) == 1
+    for bad_power, bad_policy in [('mWakefulness=Dozing', policy), ('mWakefulness=Asleep', policy),
+                                  (power, policy.replace('false', 'true')), ('', policy), (power, '')]:
+        try:
+            interactive_state(lambda *c, **k: bad_power if c[-1] == 'power' else bad_policy)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('息屏、锁屏或无法识别的屏幕状态被接受')
     assert launch_time(good, component) == 321
     for bad in (good.replace('COLD', 'WARM'), good.replace('321', '0'),
                 good.replace('Status: ok', 'Status: error'), good.replace('TotalTime: 321', '')):
@@ -116,6 +166,8 @@ def self_test():
         saves, commands = [], []
         def fake_adb(*command, **kwargs):
             commands.append(command)
+            display = display_output(command)
+            if display is not None: return display
             if command[:3] == ('shell', 'am', 'start'):
                 if isinstance(failure, Exception): raise failure
                 return failure
@@ -127,7 +179,7 @@ def self_test():
             raise AssertionError('启动失败没有上抛')
         except (ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
             if isinstance(failure, Exception): assert error is failure
-        assert len(report['invalid_starts']) == 1 and len(saves) == 7
+        assert len(report['invalid_starts']) == 1 and len(saves) == 9
         entry = report['invalid_starts'][0]
         assert report['launches'] == [entry] and entry['status'] == 'failed'
         assert entry['started_monotonic_ns'] > 0 and entry['started_at']
@@ -137,9 +189,26 @@ def self_test():
         assert any('--pid=2580' in c and 'main' in c and 'system' in c for c in commands)
         assert not any('force-stop' in c or '-c' in c for c in commands)
     report, saves = {'invalid_starts': []}, []
-    assert launch_once(lambda *a, **k: good, component, report, lambda: saves.append(True), phase='sample') == (321, good)
+    assert launch_once(lambda *a, **k: display_output(a) or good, component, report, lambda: saves.append(True), phase='sample') == (321, good)
     assert not report['invalid_starts'] and len(saves) == 2
     assert report['launches'][0]['launch_ms'] == 321 and report['launches'][0]['status'] == 'measured'
+    for asleep_on in (1, 2):
+        report, commands, power_reads = {'invalid_starts': []}, [], []
+        def sleeps_during_launch(*command, **kwargs):
+            commands.append(command)
+            if command == ('shell', 'dumpsys', 'power'):
+                power_reads.append(True)
+                return power if len(power_reads) < asleep_on else 'mWakefulness=Dozing'
+            if command == ('shell', 'pidof', 'system_server'): return '2580'
+            return display_output(command) or good
+        try:
+            launch_once(sleeps_during_launch, component, report, lambda: None)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('启动前或启动中息屏仍计为成功')
+        assert len(report['invalid_starts']) == 1 and report['launches'][0]['status'] == 'failed'
+        assert any(c[:3] == ('shell', 'am', 'start') for c in commands) == (asleep_on == 2)
     for pid in ('2580', '2580 2581'):
         commands, entry = [], {}
         def diagnostic_adb(*command, **kwargs):
@@ -234,11 +303,11 @@ def main():
             adb('pull', paths[0][8:], str(old))
             if sha256(old) not in {v['sha256'] for v in apks.values()}:
                 p.error('设备上已有不同测试包，拒绝覆盖或清数据')
-    report = dict(schema_version=1, package=args.package, component=args.component,
+    report = dict(schema_version=2, package=args.package, component=args.component,
                   serial=args.serial, fingerprint=adb('shell', 'getprop', 'ro.build.fingerprint').strip(),
                   signer_sha256=next(iter(certs)), apks=apks, samples_per_variant=args.samples,
                   block=args.block, interval_seconds=args.interval_seconds, seed=20261014, compilation='reset_then_verify',
-                  scope='进程冷启动到指定首屏；1 秒后主进程 PSS；不代表 TTFD、峰值内存或业务 SLA',
+                  scope='每块重装后预热，再测进程冷启动到指定首屏及 1 秒后主进程 PSS；不代表 TTFD、峰值内存或业务 SLA',
                   rows=[], blocks=[], warmups=[], launches=[], invalid_starts=[], status='running')
     if args.resume:
         previous = json.loads(args.output.read_text())
@@ -297,7 +366,10 @@ def main():
                     continue
                 print(f'第 {block + 1} 轮，{name}', flush=True)
                 adb('shell', 'am', 'force-stop', args.package)
-                installed = adb('install', '--no-incremental', '-r', apks[name]['path'])
+                # 每块本就清除数据；重装避免系统升级引导页干扰首个样本，不把它当作升级测试。
+                if adb('shell', 'pm', 'path', args.package, missing_ok=True).strip():
+                    adb('uninstall', args.package)
+                installed = adb('install', '--no-incremental', apks[name]['path'])
                 if 'Success' not in installed or adb('shell', 'pm', 'clear', args.package).strip() != 'Success':
                     raise RuntimeError('测试包安装或清理失败')
                 reset = adb('shell', 'cmd', 'package', 'compile', '--reset', args.package)

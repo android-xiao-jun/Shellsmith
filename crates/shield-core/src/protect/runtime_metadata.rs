@@ -4,6 +4,7 @@ use crate::protect::native_alias::NativeAliasProtocol;
 
 const STANDARD_RUNTIME_PROTOCOL: u32 = 2;
 const MEMORY_RUNTIME_PROTOCOL: u32 = 3;
+const NATIVE_MEMORY_RUNTIME_PROTOCOL: u32 = 4;
 const CACHE_SCHEMA: u32 = 1;
 const MEMORY_DEX_MIN_API: u32 = 31;
 
@@ -15,8 +16,15 @@ pub(crate) struct RuntimeMetadata {
     pub(crate) runtime_ui: bool,
     pub(crate) environment_policy: bool,
     pub(crate) memory_dex: bool,
+    pub(crate) memory_dex_required: bool,
+    pub(crate) native_so_memory: bool,
+    pub(crate) native_archive_refs: bool,
+    pub(crate) dex_file_streaming: bool,
+    pub(crate) offline_key_provider: bool,
     pub(crate) byos_remote_key: bool,
     pub(crate) byos_auth: Option<crate::ByosAuth>,
+    pub(crate) risk_events_v1: bool,
+    pub(crate) protected_resources_v1: bool,
     pub(crate) xop_pvm2: bool,
     /// 壳运行时静态链入的 Xop 解释器支持的最高 PVM2 镜像格式版本。
     /// 旧资源包没有该字段时为 None；启用 PVM2 必须重建资源包。
@@ -28,6 +36,8 @@ pub(crate) struct RuntimeMetadata {
     pub(crate) assets_bridge_method: Option<String>,
     pub(crate) native_so_text: bool,
     pub(crate) native_so_functions: bool,
+    /// 支持的 SO 密钥表格式；缺失时不得生成要求完整密文校验的新严格产物。
+    pub(crate) native_so_format: Option<u32>,
 }
 
 impl RuntimeMetadata {
@@ -39,6 +49,47 @@ impl RuntimeMetadata {
         let environment_policy = parse_bool(json, "environment_policy")
             .context("metadata.json 缺少 environment_policy")?;
         let memory_dex = parse_bool(json, "memory_dex").context("metadata.json 缺少 memory_dex")?;
+        let document: serde_json::Value =
+            serde_json::from_str(json).context("Runtime 元数据不是有效 JSON")?;
+        let memory_dex_required = match document.get("memory_dex_required") {
+            None => false,
+            Some(value) => value
+                .as_bool()
+                .context("memory_dex_required 必须是布尔值")?,
+        };
+        let native_so_memory = match document.get("native_so_memory") {
+            None => false,
+            Some(value) => value.as_bool().context("native_so_memory 必须是布尔值")?,
+        };
+        let native_archive_refs = match document.get("native_archive_refs") {
+            None => false,
+            Some(value) => value
+                .as_bool()
+                .context("native_archive_refs 必须是布尔值")?,
+        };
+        anyhow::ensure!(
+            !native_archive_refs
+                || (parse_u32(json, "min_android_api").is_some_and(|api| api >= 21)
+                    && parse_u32(json, "native_so_format") == Some(4)),
+            "原生归档引用需要 API 21 以上及 PSO4 Runtime"
+        );
+        anyhow::ensure!(
+            !native_so_memory
+                || (runtime_protocol == NATIVE_MEMORY_RUNTIME_PROTOCOL
+                    && memory_dex_required
+                    && parse_u32(json, "native_so_format") == Some(4)
+                    && (parse_bool(json, "byos_remote_key") == Some(true)
+                        || parse_bool(json, "offline_key_provider") == Some(true))),
+            "SO 内存候选需要协议 4、必须内存 DEX、PSO4 和包外密钥能力"
+        );
+        anyhow::ensure!(
+            !memory_dex_required || memory_dex,
+            "必须内存加载需要内存 Runtime"
+        );
+        anyhow::ensure!(
+            !memory_dex_required || parse_u32(json, "min_android_api") == Some(MEMORY_DEX_MIN_API),
+            "必须内存 Runtime 的最低 API 必须为 {MEMORY_DEX_MIN_API}"
+        );
         let byos_remote_key = parse_bool(json, "byos_remote_key").unwrap_or(false);
         let byos_auth: Option<crate::ByosAuth> = if byos_remote_key {
             anyhow::ensure!(
@@ -54,9 +105,19 @@ impl RuntimeMetadata {
         } else {
             None
         };
+        let risk_events_v1 = parse_bool(json, "risk_events_v1").unwrap_or(false);
+        anyhow::ensure!(
+            !risk_events_v1 || byos_auth == Some(crate::ByosAuth::DeviceApproval),
+            "风险事件协议需要设备批准运行时"
+        );
         if let Some(auth) = byos_auth {
             anyhow::ensure!(
-                parse_u32(json, "min_android_api") == Some(auth.min_android_api()),
+                parse_u32(json, "min_android_api")
+                    == Some(if memory_dex_required {
+                        MEMORY_DEX_MIN_API
+                    } else {
+                        auth.min_android_api()
+                    }),
                 "BYOS {} Runtime 的最低 API 必须为 {}，请重建对应资源",
                 auth.as_str(),
                 auth.min_android_api()
@@ -99,7 +160,11 @@ impl RuntimeMetadata {
         }
         let stub_component_factory = match (runtime_protocol, memory_dex) {
             (STANDARD_RUNTIME_PROTOCOL, false) => None,
-            (MEMORY_RUNTIME_PROTOCOL, true) => {
+            (MEMORY_RUNTIME_PROTOCOL, true) | (NATIVE_MEMORY_RUNTIME_PROTOCOL, true) => {
+                anyhow::ensure!(
+                    runtime_protocol != NATIVE_MEMORY_RUNTIME_PROTOCOL || native_so_memory,
+                    "协议 4 需要显式 SO 内存能力"
+                );
                 let min_api = parse_u32(json, "memory_dex_min_api")
                     .context("metadata.json 缺少 memory_dex_min_api")?;
                 if min_api != MEMORY_DEX_MIN_API {
@@ -132,8 +197,15 @@ impl RuntimeMetadata {
             native_alias: NativeAliasProtocol::parse(json)?,
             environment_policy,
             memory_dex,
+            memory_dex_required,
+            native_so_memory,
+            native_archive_refs,
+            dex_file_streaming: parse_bool(json, "dex_file_streaming").unwrap_or(false),
+            offline_key_provider: parse_bool(json, "offline_key_provider").unwrap_or(false),
             byos_remote_key,
             byos_auth,
+            risk_events_v1,
+            protected_resources_v1: parse_bool(json, "protected_resources_v1").unwrap_or(false),
             xop_pvm2,
             xop_pvm2_format: parse_u32(json, "xop_pvm2_format"),
             xop_vm_bridge,
@@ -143,6 +215,7 @@ impl RuntimeMetadata {
             assets_bridge_method,
             native_so_text,
             native_so_functions,
+            native_so_format: parse_u32(json, "native_so_format"),
         })
     }
 }
@@ -217,6 +290,15 @@ mod tests {
             let mode = auth.as_str();
             let min_api = auth.min_android_api();
             let json = METADATA.replace("\"memory_dex\":false", &format!("\"memory_dex\":false,\"byos_remote_key\":true,\"byos_auth\":\"{mode}\",\"byos_fetch_protocol\":2,\"min_android_api\":{min_api}"));
+            assert!(!RuntimeMetadata::parse(&json).unwrap().risk_events_v1);
+            let risk = json.replace(
+                "\"memory_dex\":false",
+                "\"memory_dex\":false,\"risk_events_v1\":true",
+            );
+            assert_eq!(
+                RuntimeMetadata::parse(&risk).is_ok(),
+                auth == crate::ByosAuth::DeviceApproval
+            );
             assert_eq!(
                 RuntimeMetadata::parse(&json)
                     .unwrap()
@@ -265,6 +347,7 @@ mod tests {
         assert!(!metadata.assets_pas2);
         assert!(!metadata.native_so_text);
         assert!(!metadata.native_so_functions);
+        assert_eq!(metadata.native_so_format, None);
         assert!(metadata.stub_component_factory.is_none());
     }
 
@@ -282,10 +365,38 @@ mod tests {
     fn parses_native_so_function_capability() {
         let metadata = RuntimeMetadata::parse(&METADATA.replace(
             "\"memory_dex\":false",
-            "\"memory_dex\":false,\n        \"native_so_functions\":true",
+            "\"memory_dex\":false,\n        \"native_so_functions\":true,\n        \"native_so_format\":4",
         ))
         .unwrap();
         assert!(metadata.native_so_functions);
+        assert_eq!(metadata.native_so_format, Some(4));
+    }
+
+    #[test]
+    fn 原生归档引用必须显式声明兼容运行时() {
+        let supported = METADATA.replace("\"memory_dex\":false",
+            "\"memory_dex\":false,\"native_archive_refs\":true,\"min_android_api\":21,\"native_so_format\":4");
+        assert!(
+            RuntimeMetadata::parse(&supported)
+                .unwrap()
+                .native_archive_refs
+        );
+        assert!(
+            !RuntimeMetadata::parse(METADATA)
+                .unwrap()
+                .native_archive_refs
+        );
+        for invalid in [
+            supported.replace(
+                "\"native_archive_refs\":true",
+                "\"native_archive_refs\":\"true\"",
+            ),
+            supported.replace("\"min_android_api\":21", "\"min_android_api\":19"),
+            supported.replace("\"native_so_format\":4", "\"native_so_format\":2"),
+            supported.replace("\"native_so_format\":4", "\"native_so_format\":3"),
+        ] {
+            assert!(RuntimeMetadata::parse(&invalid).is_err());
+        }
     }
 
     #[test]
@@ -314,6 +425,13 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_or_inconsistent_protocol() {
+        for value in ["true", "\"true\"", "null", "1"] {
+            assert!(RuntimeMetadata::parse(&METADATA.replace(
+                "\"memory_dex\":false",
+                &format!("\"memory_dex\":false,\"memory_dex_required\":{value}")
+            ))
+            .is_err());
+        }
         assert!(RuntimeMetadata::parse(
             &METADATA.replace("\"runtime_protocol\":2", "\"runtime_protocol\":3")
         )
@@ -334,7 +452,53 @@ mod tests {
             );
         let metadata = RuntimeMetadata::parse(&candidate).unwrap();
         assert!(metadata.memory_dex);
+        for min_api in [21, 30, 31, 32] {
+            let required = candidate.replace(
+                "\"memory_dex\":true",
+                &format!("\"memory_dex\":true,\"memory_dex_required\":true,\"min_android_api\":{min_api}"),
+            );
+            assert_eq!(RuntimeMetadata::parse(&required).is_ok(), min_api == 31);
+        }
         assert_eq!(metadata.stub_component_factory.as_deref(), Some("msk.f"));
+    }
+
+    #[test]
+    fn 原生内存候选拒绝包内密钥和不完整能力() {
+        let candidate = METADATA
+            .replace("\"runtime_protocol\":2", "\"runtime_protocol\":4")
+            .replace(
+                "\"memory_dex\":false",
+                r#""memory_dex":true,
+                "memory_dex_min_api":31,"stub_component_factory":"msk.f",
+                "memory_dex_required":true,"min_android_api":31,
+                "native_so_memory":true,"native_so_format":4,
+                "byos_remote_key":true,"byos_auth":"device_approval","byos_fetch_protocol":2"#,
+            );
+        assert!(RuntimeMetadata::parse(&candidate).unwrap().native_so_memory);
+        let offline = candidate.replace(
+            "\"byos_remote_key\":true",
+            "\"byos_remote_key\":false,\"offline_key_provider\":true",
+        );
+        assert!(RuntimeMetadata::parse(&offline).unwrap().native_so_memory);
+        assert!(RuntimeMetadata::parse(&offline.replace(
+            "\"offline_key_provider\":true",
+            "\"offline_key_provider\":false"
+        ))
+        .is_err());
+        for (before, after) in [
+            ("\"runtime_protocol\":4", "\"runtime_protocol\":3"),
+            (
+                "\"memory_dex_required\":true",
+                "\"memory_dex_required\":false",
+            ),
+            ("\"byos_remote_key\":true", "\"byos_remote_key\":false"),
+            ("\"native_so_format\":4", "\"native_so_format\":2"),
+            ("\"native_so_format\":4", "\"native_so_format\":3"),
+            ("\"native_so_memory\":true", "\"native_so_memory\":false"),
+            ("\"native_so_memory\":true", "\"native_so_memory\":\"true\""),
+        ] {
+            assert!(RuntimeMetadata::parse(&candidate.replace(before, after)).is_err());
+        }
     }
 
     #[test]

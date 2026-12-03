@@ -1,189 +1,24 @@
-# INTERNALS.md — Shellsmith 技术内参
+# Shellsmith 技术内参
 
-> 本文档记录工程的业务细节、算法实现、数据格式与已知问题。
-> 最后更新：2026-07-07
+本文维护当前包格式、密钥边界、模块接线与加载契约。命令参数见[使用指南](../usage.md)，环境和构建见[编译指南](../ops/build.md)，缓存与环境检查见[运行时安全](runtime-security.md)。
 
----
+## 模块与桌面接线
 
-## 目录
+| 模块 | 职责 |
+|---|---|
+| `crates/shield-core` | APK/AAB 预检、变换、对齐、签名与进度协议 |
+| `crates/shield-ios` | Xcode 工作副本接线、Archive/Export 与签名验证 |
+| `apps/shield-cli`、`apps/shellsmith-mcp` | CLI 参数/JSON 与 MCP stdio 适配 |
+| `apps/shield-gui` | React 界面和 Tauri 后端，直接链接共享核心 |
+| `shield-stub` | Android Java 引导、Native 解密与解释器 |
+| `native-vmp` | 源码/bitcode 阶段的选择性 Native VMP |
+| `tools/stats-worker` | 统计、确认报告与公开反馈接口 |
 
-1. [整体架构与数据流](#一整体架构与数据流)
-2. [shield-cli 详解](#二shield-cli-详解)
-3. [加密数据格式（DEXB v6，兼容 v5）](#三加密数据格式dexb-v6兼容-v5)
-4. [加解密算法](#四加解密算法)
-5. [shield-stub 详解](#五shield-stub-详解)
-6. [与 360 加固的差异](#六与-360-加固的差异)
-7. [加固前后 APK 结构对比](#七加固前后-apk-结构对比)
-8. [已知 Bug 与设计隐患](#八已知-bug-与设计隐患)
-9. [统一 APK 预检模型](#九统一-apk-预检模型)
-10. [后续迭代方向](#十后续迭代方向)
+GUI 后端在阻塞任务中调用核心，任务状态由 `task_manager.rs` 统一修改，通过 `task-state` 推送不可变快照；前端按任务编号与类型过滤。`main.rs` 只做启动、状态注入和 command 注册。核心不依赖 Tauri 类型。
 
----
+工具路径优先使用发布包/Tauri 资源，再使用用户及系统数据目录和开发目录；AppImage 使用 `$APPDIR` 对应资源。Windows 路径统一用 `dunce::simplified()`，子进程统一用 `no_window_command()`。具体查找实现以 `utils.rs`、`app_paths.rs` 为准，不维护逐文件目录树。
 
-## 一、整体架构与数据流
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                      shield-cli（Rust）                          │
-│                                                                 │
-│  shield protect -i app.apk -o protected.apk                     │
-│                                                                 │
-│  ① apktool d          解包 APK（不反编译 Smali）                │
-│  ② modify_manifest    注入 StubApp / meta-data                  │
-│  ③ extract_signature  提取原始 APK 证书 SHA-256 指纹（3级降级） │
-│  ④ process_dex        DEX → Zstd 压缩 → ChaCha20-Poly1305 加密 │
-│                        → DEXB v6 payload（签名绑定，IKM 包裹） │
-│  ⑤ inject_runtime     解压 resources.zip 注入 stub + .so；      │
-│                        DEXB payload 以 MSHD 块追加到            │
-│                        classes.dex 原始 file_size 之后；       │
-│                        最终 file_size 更新为包含追加块的全长  │
-│  ⑥ apktool b + 内置对齐  重打包并执行 4 KB / 16 KB ZIP 对齐      │
-└──────────────────────────────┬──────────────────────────────────┘
-                               │ protected.apk（未签名，需签名后安装）
-                               ▼
-              apksigner sign → 可安装 APK
-
-
-┌─────────────────────────────────────────────────────────────────┐
-│                 shield-stub（Android 设备上）                    │
-│                                                                 │
-│  App 启动                                                       │
-│  ① StubApp.attachBaseContext()                                  │
-│     ├─ exemptHiddenApi()                                        │
-│     ├─ Ld.extractDexFiles(ctx) ──JNI──► Rust                   │
-│     │      扫描 classes.dex 末尾 MSHD magic                     │
-│     │      → 提取 DEXB v6 payload                              │
-│     │      → 当前签名参与 HKDF 派生密钥 → ChaCha20-Poly1305 解密│
-│     │      → timing-safe 签名指纹比对（v5/v6）                 │
-│     │      → DEXB flags 指定的 1/2/3 层 Zstd 解压              │
-│     │      → 落地到 app_dex/v{versionCode}/                    │
-│     ├─ Ld.p() ──JNI──► Rust                                    │
-│     │      JNI 层调用 DexPathList.addDexPath()                  │
-│     │      （不受 hidden API 限制，Java 反射作为降级路径）       │
-│     └─ makeRealApp() → 真实 Application.attach()               │
-│  ② StubApp.onCreate()                                          │
-│     ├─ replaceAppReferences()                                   │
-│     ├─ ARouterCompat.prepareARouterRouteMap()（按需）           │
-│     └─ realApp.onCreate()                                       │
-└─────────────────────────────────────────────────────────────────┘
-```
-
----
-
-## 二、shield-cli 详解
-
-### 2.1 命令行参数
-
-```
-shield protect [OPTIONS] --input <APK> --output <APK>
-
-  -i, --input <APK>   输入 APK 路径
-  -o, --output <APK>  输出 APK 路径
-  -v, --verbose       输出详细日志
-```
-
-工具路径无需配置，按以下优先级自动检测：
-
-1. 发布包路径：`bin/../lib/apktool.jar`、`bin/../resources/resources.zip`
-2. 用户数据目录（`ProjectDirs`）
-3. 系统数据目录（`/usr/local/share/mocika-shield/` 等）
-4. 开发环境路径：`tools/apktool_3.0.3.jar`、`shield-stub/build/outputs/resources/resources.zip`
-
-### 2.2 protect 命令核心流程
-
-#### 步骤 ① 解包 APK
-
-```bash
-java -jar apktool.jar d <input.apk> -o <tmp/apk> -f --no-src
-```
-
-- `--no-src`：不反编译 Smali，只解压资源和 Manifest
-- `-f`：强制覆盖目标目录
-
-解包完成后会在修改 Manifest 前做一次受限的资源格式规范化：只扫描 `res/` 内扩展名为 `.png` 的文件；若文件头确认是 JPEG，则无损改名为同名 `.jpg`，使后续 aapt2 按真实格式编译。正常 PNG 和其他资源不会改动。对于 `.9.png` 九宫格资源或同名 `.jpg` 已存在的情况，流程会明确失败，绝不覆盖文件、转码图片或猜测资源语义。
-
-#### 步骤 ② Manifest 修改
-
-使用 `xmltree 0.10` 进行结构化修改（非正则字符串操作）：
-
-```xml
-<!-- 修改前 -->
-<application android:name="com.example.MyApp" ...>
-
-<!-- 修改后 -->
-<application android:name="dev.mocika.shield.loader.StubApp" ...>
-    <meta-data android:name="ORIGINAL_APPLICATION"
-               android:value="com.example.MyApp" />
-```
-
-- 删除 `android:appComponentFactory`（与壳 Application 冲突）
-- 检查是否已存在 `ORIGINAL_APPLICATION`，避免重复插入（幂等）
-- 签名指纹不写入 Manifest，改为写入 DEXB v6 头部并参与包裹/载荷密钥派生
-
-#### 步骤 ③ 签名提取
-
-```
-java -jar apksigner.jar verify --print-certs <apk>
-    ↓ 验证 APK 的实际有效签名
-解析当前 APK 内容签名证书的 "certificate SHA-256 digest"
-    ↓
-规范化为大写 64 位十六进制
-```
-
-> 取 **当前 X.509 内容签名证书 DER 的 SHA-256**。`apksigner` 的 `certificate SHA-256 digest` 与 Runtime 侧对 `PackageManager` 返回的 `Signature.toByteArray()` 计算 SHA-256 口径一致。
-
-安全约束：
-
-- 不使用 `keytool -jarfile` 提取 APK 证书，避免严格 V2/V3-only APK 无法读取，也避免命中已经失效的 V1 残留证书
-- 只接受 `apksigner` 验证成功的 APK
-- 忽略 public key digest 和 Source Stamp 证书，只读取 APK 内容签名证书摘要
-- DEXB v6 只支持一个签名指纹；检测到多签名 APK 时直接拒绝加固
-- 加固输出重新签名时必须继续使用该当前证书对应的 keystore，否则设备运行时取得的实际指纹不同，AEAD 解密和指纹比较都会失败
-- GUI 配置自动签名时，所选证书指纹必须在解包前与输入 APK 指纹一致；不一致或读取失败直接终止，不生成加固产物
-- 核心加固入口会独立检查 MSHD 追加块并拒绝已加固 APK，不能依赖 GUI 预检作为唯一防线
-
-#### 步骤 ④ DEX 打包
-
-```
-原始 DEX 文件（classes.dex、classes2.dex ...）
-    ↓ 逐个 Zstd 压缩（level 19）
-    ↓ 构建 DEXB v6 buffer（含签名指纹、build_id 与包裹 IKM）
-    ↓ 随机 nonce + HKDF-SHA256 派生包裹/载荷密钥
-    ↓ ChaCha20-Poly1305 加密
-→ DEXB v6 格式完整内容
-```
-
-DEX 排序规则：`classes.dex` 永远最前，其余按文件名字典序。
-
-#### 步骤 ⑤ Runtime 注入
-
-`resources.zip` 内部结构：
-
-```
-stub-classes.dex               ← 壳 Java 层编译产物
-lib/
-├─ arm64-v8a/libmocikashield.so
-├─ armeabi-v7a/libmocikashield.so
-├─ x86/libmocikashield.so
-└─ x86_64/libmocikashield.so
-metadata.json
-```
-
-注入逻辑：
-1. 解压 `resources.zip` 到 APK 目录
-2. `stub-classes.dex` → 重命名为 `classes.dex`（占据主 dex 位置）
-3. **将 DEXB v6 加密数据以 MSHD 块格式追加到 `classes.dex` 原始 `file_size` 之后**；随后修正 DEX header，使最终 `file_size` 包含追加块总长度。标准 DEX 结构仍由自身的 map/偏移关系界定，不能把载荷位置描述为“最终 `file_size` 之外”。
-4. 跳过所有含 `libzstd-jni` 的文件（Rust 静态链接了 zstd）
-
-#### 步骤 ⑥ 重打包
-
-```bash
-java -jar apktool.jar b <tmp/apk> -o <output.apk> -f
-```
-
-完成后打印输入/输出文件大小与压缩比。
-
----
+GUI 配置为 `config.toml`，证书、加密密码与项目身份在 `shield.db`，托管证书在 `keystores/`；CLI 使用独立且不保存密码的 `shield-cli.toml`。前端和任务事件只持有证书编号/元数据，密码由后端解析后进入签名调用。数据路径及恢复见[配置位置](../usage.md#配置与证书数据位置)。
 
 ## 三、加密数据格式（DEXB v6，兼容 v5）
 
@@ -316,6 +151,33 @@ v6 不通过 Manifest 写入 `ENCRYPTION_KEY`，也不在头部直接存放 IKM�
 
 ---
 
+### DEXB v6 的机密性边界（已知边界，不是可修复的实现缺陷）
+
+「隐患 4」修的是**重打包防护**：v6 把证书指纹与 build_id 绑定到密钥派生，运行时会比对
+实际签名，改包重签后无法解密、启动失败。这一点成立，并且有回归覆盖。
+
+但它**不提供针对静态分析的机密性**，原因在协议的输入集合上：
+
+- 包裹密钥 `derive_envelope_key(证书指纹, build_id)` 的两个输入都以明文写在 DEXB 头部；
+- 包裹后的 IKM、载荷 nonce 与密文同样在头部可见。
+
+因此仅凭 APK 文件本身（不需要设备、不需要原始证书、不需要 Root 或 Frida）即可算出包裹密钥、
+还原 IKM，进而用同一份 IKM 派生 `dexb/v6`、`xop-pvm2`、`assets-pas2`、`native-so` 四路密钥，
+解出全部业务 DEX、PVM2 虚拟化字节码、加密 assets 与业务 `.text`。该性质由
+`crates/shield-core/src/dex_packer/packer.rs` 的 `parse_bin` 辅助函数与
+「离线仅凭包内头部即可还原 IKM 与载荷」测试直接证明，`dex_packer/crypto.rs` 的注释也早已写明
+「不是客户端秘密存储」。
+
+要真正获得机密性，必须让**首次解密所需的秘密也不在 APK 中**，通过受控预置或鉴权取钥获得。单纯把已公开的 IKM 用设备 Keystore 重新包裹，只是换了密钥存储方式，不能满足“仅凭 APK 无法解密”：
+
+默认 v6 的对外说明是提高逆向与篡改成本，不提供载荷机密性。当前可选的 [BYOS 模式](byos-key-server.md)通过使用方服务授权取钥，安装身份与设备上的密钥存储不能替代可信的首次秘密来源。
+
+显式的 [USB 受控预置模式](offline-key-provisioning.md) 复用 v7 包外取钥载荷，首次解密秘密独立交给设备密钥提供器，
+不经过 v6 的公开包裹恢复路径。默认安装即用模式和既有 v6 产物仍保留本节所述边界。
+
+---
+
+
 ## 五、shield-stub 详解
 
 ### 5.1 Java 壳层启动时序
@@ -438,7 +300,7 @@ API 21～23 没有 `addDexPath(String, File)`，由 `DexInjector` 直接调用�
 - Android 5.0～6.0（API 21～23）：Element 工厂注入，已通过 API 21/23 官方 ARM64 模拟器回归；Android 6.0 工控设备已验证首次安装、清除数据、覆盖安装、多 DEX、Native 库和主要业务功能
 - Android 7.0（API 24）及以上：`addDexPath(String, File)` 注入
 - API 26+ `optimizedDirectory` 参数被忽略（传 null）
-- Android 4.4（API 19～20）：通过独立的工控兼容资源提供；r25c、Rust 1.77.2 的 Native 构建、Dalvik 双 DEX 注入、自定义 Application、首次安装、清除数据和覆盖安装已在 API 19 模拟器通过，同一 APK 也已通过 API 21、23 跨版本回归，Android 4.4.2 `armeabi-v7a`/NEON 工控真机已确认正常运行，详见 [Android 4.4 工控兼容设计](android-4.4-compatibility.md)
+- Android 4.4（API 19～20）：通过独立的工控兼容资源提供；r25c、Rust 1.77.2 的 Native 构建、Dalvik 双 DEX 注入、自定义 Application、首次安装、清除数据和覆盖安装已在 API 19 模拟器通过，同一 APK 也已通过 API 21、23 跨版本回归，Android 4.4.2 `armeabi-v7a`/NEON 工控真机已确认正常运行，详见 [Android 4.4 工控兼容设计](../ops/build.md#android-44-工控构建)
 
 ### 5.4 ARouter 路由表补注册
 
@@ -451,176 +313,66 @@ API 21～23 没有 `addDexPath(String, File)`，由 `DexInjector` 直接调用�
 
 ---
 
-## 六、与 360 加固的差异
+## Native 打包与任务别名
 
-> 分析样本：某公开可分析的第三方加固 APK。
+本文维护 Native 库压缩、ZIP 对齐、ELF 页大小和壳库任务别名的现行契约。用户操作见[使用指南](../usage.md)，源码级函数虚拟化见 [Native VMP SDK](../../native-vmp/README.md)。
 
-| 维度 | 当前方案（Shellsmith） | 360 加固（参考） |
-|------|--------------------------|----------------|
-| **加密 DEX 存储** | `classes.dex` 末尾追加 MSHD 块（工具不可见） | `classes.dex` 末尾追加（magic `71 68 00 01`） |
-| **壳 SO 位置** | `lib/` 目录（系统自动加载） | `assets/`（手动 extract + dlopen） |
-| **DEX 注入方式** | JNI 优先 + Java 反射降级 | Native 层直接操作 `dexElements` |
-| **加密算法** | Zstd + ChaCha20-Poly1305 + HKDF-SHA256（AEAD） | 私有算法（native 混淆，不可见） |
-| **隐藏 API 绕过** | JNI（不受限）+ Java `VMRuntime.setHiddenApiExemptions` 降级 | Native 层（JNI 不受限制） |
-| **签名校验** | DEXB v6 头部记录指纹，参与包裹/载荷密钥派生并 timing-safe 比对 | 有 |
-| **安全检测** | Rust Native 层每次启动执行反调试检查；可选严格策略额外检测高置信 Root、ADB Root 与注入信号，命中后拒绝启动 | 内置反调试、Root、模拟器检测 |
+### 压缩与对齐
 
----
+加固流程读取原 Manifest 的 `android:extractNativeLibs`，按三态传递到核心 ZIP 重写阶段：
 
-## 七、加固前后 APK 结构对比
+| 原值 | 输出规则 |
+|---|---|
+| `false` | 所有 `lib/**/*.so` 使用 ZIP `Stored`，数据偏移按 16 KB 对齐 |
+| `true` | 保留重打包后的压缩策略，不改 Manifest |
+| 未设置 | 保留平台和原构建策略，不主动写入属性 |
 
+`extractNativeLibs=false` 要求系统直接映射 APK 中的库。压缩的 `.so` 即使通过 ZIP 对齐检查，仍可能报 `INSTALL_FAILED_INVALID_APK: Failed to extract native libraries`。原 APK 没有 Native 库、加固后首次注入壳库时也必须执行相同策略。
+
+以下三项分别验证，不能互相替代：
+
+- ZIP `Stored`：允许从 APK 直接映射。
+- ZIP 16 KB 对齐：保证条目数据偏移符合要求。
+- ELF `LOAD` 段对齐：保证库本身支持目标设备页大小。
+
+`zipalign -c -P 16 -v 4` 只检查 ZIP 偏移。签名流程的通用对齐不能补救加固阶段错误的压缩策略；不得通过强制改成 `extractNativeLibs=true` 交付修复。
+
+### 模块职责与失败处理
+
+- `protect::manifest` 解析原属性，`protect_api` 在当前任务中传递策略。
+- `zipalign` 按策略处理压缩与数据对齐，Native ELF 审计检查架构、依赖和段对齐。
+- GUI/CLI 展示核心错误，不另设打包策略开关。
+- 路径异常、重复条目、缺少 ABI 壳库、压缩或对齐不符时终止，不交付不完整输出。
+- AAB 库可能位于 ABI split；运行时检查 `sourceDir` 与 `splitSourceDirs`。分发及证书边界见 [AAB 用法](../usage.md#aab-加固与分发边界)。
+
+### 壳库任务别名
+
+资源包内部保留规范名称 `libmocikashield.so`；每次加固为输出选择一个 16 字节的小写字母主体，同一任务各 ABI 使用同名库。名称不得覆盖原 APK 任意 ABI 下的业务库，不冒充应用或第三方 SDK，不增加 GUI 配置。
+
+资源 `metadata.json` 的名称协议为：
+
+```json
+{
+  "native_library": "libmocikashield.so",
+  "native_name_placeholder": "mocikanativeslot",
+  "native_name_length": 16,
+  "native_name_scheme": 1
+}
 ```
-原始 APK：                          加固后 APK：
-├─ classes.dex                     ├─ classes.dex  ← 壳 DEX + 末尾追加 MSHD 加密块
-├─ classes2.dex                    │               （工具看不到追加数据，无 assets/app.bin）
-├─ classes3.dex                    ├─ lib/
-├─ assets/                         │   ├─ arm64-v8a/libmocikashield.so   ← 新增
-│   └─ ...（原有资源）              │   ├─ armeabi-v7a/libmocikashield.so ← 新增
-├─ lib/                            │   ├─ x86/libmocikashield.so         ← 新增
-│   └─ arm64-v8a/...              │   └─ x86_64/libmocikashield.so      ← 新增
-├─ AndroidManifest.xml             ├─ AndroidManifest.xml
-│   Application=原始类             │   ├─ Application=msk.b（R8 混淆后的 StubApp，由 metadata.json 读取）
-└─ res/                            │   └─ meta-data（ORIGINAL_APPLICATION）
-                                   └─ res/
-```
 
----
+加固端同步改写库名和 Stub DEX 中完整的 `mocikanativeslot` 字符串，保持长度并重算 DEX 校验值。替换前必须检查实际相邻 `string_ids` 的排序；当前候选使用 `modular...`，不能恢复会越过 BYOS 字符串 `module` 的旧候选。未支持的排序边界、占位符异常或名称冲突均拒绝，失败时保留原 DEX。
 
-## 八、已知 Bug 与设计隐患
+标准与 API 19 资源使用同一名称契约。协议缺失、未知版本、无法生成无冲突候选、注入后仍有规范名称或占位符时失败，不回退到固定品牌名。实现和边界检查见 `crates/shield-core/src/protect/native_alias.rs`。
 
-### Bug 1：Manifest 修改用字符串操作 ✅ 已修复
+任务别名仅减少固定文件名特征，不改变密钥格式或 JNI 语义，也不隐藏 ELF 内容、加载行为或加固事实。
 
-- **问题**：使用正则 + 字符串操作 XML，部分混淆 Manifest 可能修改失败
-- **修复**：改用 `xmltree 0.10` 结构化修改
+### 回归要求
 
----
+同时覆盖原 APK 有/无 Native 库、Manifest 三态、各受支持 ABI，以及首次安装、缓存启动、清数据和同签覆盖升级。API 19、Android 9 共享库、ARouter 与 16 KB 路径按改动范围加入[兼容性矩阵](../process/test-checklist.md#兼容性矩阵)。
 
-### 隐患 2：DEX 注入依赖 Android 内部 API ✅ 已缓解
+名称变更不得修改业务库、ELF 工具链、缓存身份或原始输入。发布前按[回归清单](../process/test-checklist.md)分别核验压缩、ZIP 偏移、ELF 段和设备安装启动；本地结构通过不能替代目标设备和 Play 分发验证。
 
-- **位置**：`shield-stub/src/main/java/.../StubApp.java`
-- **问题**：反射调用 `DexPathList.addDexPath()`，属于 `@UnsupportedAppUsage`
-- **当前状态**：已通过 JNI 优先路径缓解（JNI 不受 hidden API 限制），Java 反射仅作为降级路径
-
----
-
-### 隐患 3：XOR 无 KDF ✅ 已修复
-
-- **问题**：XOR 直接使用原始 key，无派生、无随机性，存在已知明文攻击面
-- **修复**：升级为 ChaCha20-Poly1305 + HKDF-SHA256，DEXB 格式升级至 v6；v5 仅用于兼容旧包
-
----
-
-### 隐患 4：无签名校验 ✅ 已修复
-
-- **问题**：无任何运行时安全检测，可被重打包攻击
-- **修复**：DEXB v6 将签名指纹与随机 build_id 绑定到包裹和载荷派生，Rust Native 层执行 timing-safe 比对；v5 只用于兼容迁移
-
----
-
-### DEXB v6 的机密性边界（已知边界，不是可修复的实现缺陷）
-
-「隐患 4」修的是**重打包防护**：v6 把证书指纹与 build_id 绑定到密钥派生，运行时会比对
-实际签名，改包重签后无法解密、启动失败。这一点成立，并且有回归覆盖。
-
-但它**不提供针对静态分析的机密性**，原因在协议的输入集合上：
-
-- 包裹密钥 `derive_envelope_key(证书指纹, build_id)` 的两个输入都以明文写在 DEXB 头部；
-- 包裹后的 IKM、载荷 nonce 与密文同样在头部可见。
-
-因此仅凭 APK 文件本身（不需要设备、不需要原始证书、不需要 Root 或 Frida）即可算出包裹密钥、
-还原 IKM，进而用同一份 IKM 派生 `dexb/v6`、`xop-pvm2`、`assets-pas2`、`native-so` 四路密钥，
-解出全部业务 DEX、PVM2 虚拟化字节码、加密 assets 与业务 `.text`。该性质由
-`crates/shield-core/src/dex_packer/packer.rs` 的 `parse_bin` 辅助函数与
-「离线仅凭包内头部即可还原 IKM 与载荷」测试直接证明，`dex_packer/crypto.rs` 的注释也早已写明
-「不是客户端秘密存储」。
-
-要真正获得机密性，必须引入**包外秘密**，二者只能选一：
-
-| 方案 | 做法 | 代价 |
-|------|------|------|
-| 设备绑定密钥 | 首次运行在 `AndroidKeyStore` 生成不可导出密钥并重新包裹 IKM，后续启动用该密钥解包 | 首次仍可用公开材料还原，只能提高后续设备上提取的成本；跨设备/清数据场景需要重新引导 |
-| 服务端下发密钥 | DEX 密文与密钥分离，运行时经鉴权与设备证明向服务端取密钥 | 真正消除离线解密，但改变「本地离线工具」定位，需要服务与隐私说明同步更新 |
-
-在产品未选择上述任一路线前，对外表述必须与实现一致：v6 提供的是**提高逆向与篡改成本**，
-不是载荷保密。README 的安全边界与本节保持同步。
-
----
-
-### 隐患 5：签名降级返回固定字符串不报错 ✅ 已修复
-
-- **问题**：所有提取路径失败后返回 `"UNSIGNED_OR_UNSUPPORTED"`，无任何警告
-- **修复**：降级路径打印醒目 WARNING，提示用户先签名再加固
-
----
-
-### Bug 6：ARouterCompat 缺少 ProGuard keep 规则 ✅ 已修复
-
-- **问题**：R8 将 `ARouterCompat` 混淆为短类名（如 `a.a`），与被加固 app 的混淆产物冲突，ART 抛出 `InstantiationError`
-- **修复**：`proguard-rules.pro` 中为 `dev.mocika.shield.loader` 包下所有类补充 `-keep class ... { *; }`
-- **教训**：壳 DEX 中所有类均不应被 R8 重命名
-
----
-
-### Bug 7：`ActivityThread.currentApplication()` 在 attachBaseContext 阶段返回 null ✅ 已修复
-
-- **位置**：`shield-stub/src/main/rust/src/lib.rs`
-- **问题**：签名校验 JNI 函数内部通过静态方法获取 Context，该阶段返回 null，导致 NPE 崩溃
-- **修复**：`extractAndDecryptFromDex` 改为接受 `Context ctx` 参数，由 Java 层 `attachBaseContext` 显式传入
-- **教训**：`attachBaseContext` 阶段凡需要 Context 的 JNI 函数，必须由 Java 层显式传入
-
----
-
-### Bug 8：ProGuard 逐条列举 JNI 回调方法导致 R8 删除方法 ✅ 已修复
-
-- **位置**：`shield-stub/proguard-rules.pro`
-- **问题**：`getSignatureSha256` 仅被 JNI Native 调用，R8 无法感知，判定为死代码删除
-- **修复**：`Ld` 改为 `-keep class ... { *; }` 全保留
-- **教训**：任何被 JNI 调用的类，必须用 `{ *; }` 全保留，不能逐条列举
-
----
-
-### Bug 9：ARouter 运行期扫描补注册过晚 ✅ 已修复
-
-- **位置**：`ARouterCompat.java`、`StubApp.java`、`route_scanner.rs`
-- **问题**：壳在真实 `Application.onCreate()` 返回后才补注册路由表。ARouter 1.5.1 已在 `ARouter.init()` 内缓存空的 `InterceptorService`，导致首次安装或清除数据后路由跳转空指针；覆盖安装可能因旧缓存暂时正常。
-- **修复**：在真实 Application 启动前准备 `Root`、`Providers`、`Interceptors` 三类入口；排除 `Group` 和内部类等无效扫描结果。
-- **验证**：用户多模块 Demo 的未加固基线、加固后首次安装、清除数据后重启均通过同一套真机端到端测试，覆盖两次跨模块跳转和四种参数注入。
-- **教训**：第三方框架若在初始化过程中缓存服务实例，兼容注入必须发生在其初始化入口之前，事后补齐注册表无法修复已缓存的空状态。
-
----
-
-### Bug 10：跨加固方案升级后 ARouter 读取旧缓存 ✅ 已修复
-
-- **位置**：`ARouterCompat.java`
-- **问题**：旧版本经其他工具加固，新版本改用 Shellsmith 后覆盖安装，ARouter 会保留旧版本的 `SP_AROUTER_CACHE`。壳层提前反射注册当前路由后，`ARouter.init()` 仍会重置 `registerByPlugin` 并读取旧缓存，导致新旧路由状态混合；清除应用数据后暂时恢复。
-- **修复**：不再反射调用 ARouter 私有注册方法。真实 Application 启动前，将当前 APK 提取的路由快照同步替换到 ARouter 自有 `ROUTER_MAP`，并同步 `LAST_VERSION_NAME`、`LAST_VERSION_CODE`，由 ARouter 按原生初始化流程只加载一次。
-- **兼容**：可调试包因 ARouter 强制扫描而保留提前注册路径；未使用 ARouter、没有路由资产或使用编译期注册的应用不受影响；缓存写入失败只记录警告，不阻断应用启动。
-- **验证要求**：覆盖全新安装、清除数据后启动、Shellsmith 版本间覆盖升级、其他加固方案迁移到 Shellsmith 四条路径；迁移验证必须保持新旧 APK 签名一致。
-
----
-
-### Bug 11：Android 9 动态 DEX 覆盖系统共享库类 ✅ 已修复
-
-- **现象**：原 APK 声明 `org.apache.http.legacy` 且自身包含同名编译桩时可以正常运行，加固后在 Android 9 启动并调用 Apache HTTP 类会抛出 `RuntimeException: Stub!`；Android 16 不受影响。
-- **根因**：Android 9 依赖安装期特殊类加载上下文提供共享库优先级，动态注入的解密 DEX 不会自动继承相同解析语义，业务 DEX 中的同名类可能覆盖系统共享库实现。
-- **修复**：API 28 在注入业务 DEX 前，根据 `ApplicationInfo.sharedLibraryFiles` 确认应用声明 `org.apache.http.legacy`，扫描已解密但尚未注入的业务 DEX，并通过应用原类加载器预解析其中 `org.apache.http.*` 与 `android.net.http.*` 类；此时业务 DEX 尚不可见，只能命中系统共享库。随后保持原有业务 DEX 前插顺序，其他系统版本不改变现有路径。
-- **验证要求**：Issue #17 样本在 API 28 调用 Apache HTTP 不再加载编译桩，同时回归 API 23、API 36、ARouter 和业务类优先级。
-- **验证记录**：Issue #17 样本在官方 API 28 模拟器成功预解析 376 个共享库类，启动后未再出现 `RuntimeException: Stub!`；同一加固 APK 已在 API 23 模拟器和 API 36 真机正常启动。
-
----
-
-### 代码健壮性修复 ✅ 已修复
-
-- `payload.len() as u32` 改为 `u32::try_from()`，超 4GiB 时报错而非截断
-- MSHD 扫描改为严格一致性校验（magic + payload_len + 文件末尾三者吻合），消除误命中
-- 重复加固前裁剪 DEX 至 `file_size` 边界，确保只有一份 MSHD
-- `dex_count` 上限 256，`payload_len` 上限 512 MiB
-- DEX 文件数量 / 字节数组长度溢出防护（`i32::try_from()`）
-- 缓存写入后创建 `.done` 标记，校验时检查标记，写入成功后再删旧缓存
-
----
-
-## 九、统一 APK 预检模型
+## 统一 APK 预检模型
 
 `shield-core::preflight_apk` 是加固前 ZIP、DEX、签名和 ABI 规则的唯一入口。它不修改输入 APK，也不依赖 GUI 状态；Tauri 在此基础上只读解析 APK 内的二进制 Manifest，补充安装形态与 Android 兼容事实，再统一映射为 IPC 数据。前端只按稳定检查代码展示本地化文案。
 
@@ -647,20 +399,3 @@ API 21～23 没有 `addDexPath(String, File)`，由 `DexInjector` 直接调用�
 | `http_legacy` | `org.apache.http.legacy` 声明 | 仅记录兼容信号，保留既有 Android 9 处理 |
 
 Manifest 解析器直接读取 APK 内的 Android 二进制 XML 字符串池和元素属性，不调用 apktool、不展开资源、不创建临时目录；解析失败仅给出 `manifest_unreadable` 风险提示，不覆盖核心预检结论。未知 ABI 与支持 ABI 并存时标记为 `warning`，用户确认后可继续；确定会生成不可运行产物的条件使用 `blocked`。签名方案明细、ELF 16 KB 条件和第三方壳信号只有在能够稳定解析且不会误判后才加入，禁止用文件名猜测或把占位检查伪装成已支持能力。
-
----
-
-## 十、后续迭代方向
-
-待实现功能及进度见 [docs/process/roadmap.md](../process/roadmap.md)。
-
-以下为纯 Android 端的低优先级技术方向，暂无计划：
-
-| 项目 | 说明 |
-|------|------|
-| SO 移到 assets + 手动 dlopen | 加载前做完整性校验，防 SO 替换攻击 |
-| 加入 baseline.prof | 加速 ART 首次编译 |
-
----
-
-*最后更新：2026-07-31*

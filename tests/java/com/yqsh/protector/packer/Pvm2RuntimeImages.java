@@ -74,7 +74,8 @@ public final class Pvm2RuntimeImages {
                 out.write(com.yqsh.protector.packer.util.CryptoUtils.aesCtrCrypt(key, bytes));
             }
         }
-        Code code = new Code(1, 0, 0, 0, new short[]{0x0014, 42, 0, 0x000f},
+        // 三种 ISA 与两种清理策略都实际执行最高可表示寄存器，而非只检查编译成功。
+        Code code = new Code(254, 0, 0, 0, new short[]{(short)0xfd13, 42, (short)0xfd0f},
                 new Code.Try[0], new Code.CatchHandler[0]);
         Dex dex = receiverFixtures(Path.of(args[0], "receivers.dex"));
         List<Code> receivers = new ArrayList<>();

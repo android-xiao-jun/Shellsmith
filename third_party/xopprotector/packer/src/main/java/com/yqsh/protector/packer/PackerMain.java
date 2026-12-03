@@ -8,12 +8,15 @@ import com.wind.meditor.property.ModificationProperty;
 import com.wind.meditor.utils.NodeValue;
 
 import com.yqsh.protector.packer.util.CryptoUtils;
+import com.android.tools.smali.dexlib2.Opcodes;
+import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
 
 import net.lingala.zip4j.ZipFile;
 import net.lingala.zip4j.model.ZipParameters;
 import net.lingala.zip4j.model.enums.CompressionMethod;
 
 import java.io.ByteArrayOutputStream;
+import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -202,6 +205,13 @@ public class PackerMain {
             System.exit(1);
         }
         try {
+            if ("therouter-scan-transform".equals(args[0])) {
+                if (args.length != 3 || !"--dex-dir".equals(args[1])) {
+                    throw new IllegalArgumentException("therouter-scan-transform 需要 --dex-dir <目录>");
+                }
+                System.out.println("THEROUTER_SCAN_REWRITTEN=" + TheRouterScanRewriter.rewrite(Path.of(args[2])));
+                return;
+            }
             if ("ui-transform".equals(args[0]) || "resource-name-transform".equals(args[0])) {
                 UiProtectionTool.run(args);
                 return;
@@ -665,9 +675,7 @@ public class PackerMain {
         AssetsEncryptor.writeEncryptedIndex(
                 apkDir, "protector/native-assets.pas2", key, nativeAssets);
         if (assets.encrypted > 0) {
-            for (File dex : dexFiles) {
-                callsites += AssetCallsiteRewriter.rewrite(dex, bridge, bridgeMethod);
-            }
+            callsites = AssetCallsiteRewriter.rewrite(dexFiles, bridge, bridgeMethod);
         }
         Arrays.fill(key, (byte) 0);
         if (!javaAssets.isEmpty() && callsites == 0 && !allowExternalReader) {
@@ -718,13 +726,46 @@ public class PackerMain {
         }
     }
 
+    static void rejectMemoryBridgeCollision(File apkDir) throws IOException {
+        File[] dexes = apkDir.listFiles((directory, name) -> name.matches("classes[0-9]*\\.dex"));
+        if (dexes == null) throw new IOException("无法枚举原 APK 的 DEX");
+        for (File file : dexes) {
+            try (var input = new BufferedInputStream(new FileInputStream(file))) {
+                for (var cls : DexBackedDexFile.fromInputStream(Opcodes.getDefault(), input).getClasses()) {
+                    if (cls.getType().equals("Ldev/mocika/shield/memory/NativeBootstrap;")) {
+                        throw new IllegalArgumentException("原 APK 占用了 SO 内存加载桥类，拒绝覆盖");
+                    }
+                }
+            }
+        }
+    }
+
     /** Selective business-SO transform used by Mocika's host-owned single Stub. */
     private static void runNativeSoTransformCli(String[] args) throws Exception {
         File apkDir = null;
         File reportOut = null;
         String keyHex = null;
+        boolean memoryNative = false;
+        boolean archiveLoads = false;
+        boolean rewriteLibraries = false;
+        File archiveLibrariesFile = null;
+        Set<String> forceInclude = new LinkedHashSet<>();
         for (int i = 1; i < args.length; i++) {
-            if ("--apk-dir".equals(args[i]) && i + 1 < args.length) {
+            if ("--memory-native".equals(args[i])) {
+                memoryNative = true;
+            } else if ("--archive-load-calls".equals(args[i])) {
+                archiveLoads = true;
+            } else if ("--load-library-calls".equals(args[i])) {
+                rewriteLibraries = true;
+            } else if ("--archive-libraries-file".equals(args[i]) && i + 1 < args.length) {
+                archiveLibrariesFile = new File(args[++i]);
+            } else if ("--force-include".equals(args[i]) && i + 1 < args.length) {
+                String name = BusinessSoProtector.normalizeSoBasename(args[++i]);
+                if (!name.matches("lib[A-Za-z0-9_.+\\-]+\\.so")) {
+                    throw new IllegalArgumentException("强制纳入的 SO 名称无效：" + args[i]);
+                }
+                forceInclude.add(name);
+            } else if ("--apk-dir".equals(args[i]) && i + 1 < args.length) {
                 apkDir = new File(args[++i]);
             } else if ("--report-out".equals(args[i]) && i + 1 < args.length) {
                 reportOut = new File(args[++i]);
@@ -738,6 +779,33 @@ public class PackerMain {
         if (apkDir == null || !apkDir.isDirectory()) {
             throw new IllegalArgumentException("native-so-transform requires --apk-dir <dir>");
         }
+        if (memoryNative) rejectMemoryBridgeCollision(apkDir);
+        Set<String> archiveLibraries = new LinkedHashSet<>();
+        if (archiveLoads) {
+            if (archiveLibrariesFile == null || !archiveLibrariesFile.isFile()) {
+                throw new IllegalArgumentException(
+                        "--archive-load-calls 需要 --archive-libraries-file <逐库清单>");
+            }
+            for (String line : Files.readAllLines(archiveLibrariesFile.toPath(), StandardCharsets.UTF_8)) {
+                String name = line.trim();
+                if (name.isEmpty()) continue;
+                if (!name.matches("lib[A-Za-z0-9_.+\\-]+\\.so")) {
+                    throw new IllegalArgumentException("原生归档库名无效：" + line);
+                }
+                archiveLibraries.add(name);
+            }
+            if (archiveLibraries.isEmpty()) {
+                throw new IllegalArgumentException("原生归档库清单为空，拒绝无效保护");
+            }
+        }
+        if (archiveLoads) {
+            List<Path> dexes = new ArrayList<>();
+            try (var files = Files.list(apkDir.toPath())) {
+                files.filter(path -> path.getFileName().toString().matches("classes[0-9]*\\.dex"))
+                        .forEach(dexes::add);
+            }
+            NativeCallsiteRewriter.rewrite(dexes, archiveLibraries, Set.of());
+        }
         if (keyHex == null || keyHex.isEmpty()) {
             keyHex = System.getenv("MOCIKA_NATIVE_SO_KEY_HEX");
         }
@@ -745,6 +813,8 @@ public class PackerMain {
         BusinessSoProtector.Options options = new BusinessSoProtector.Options();
         options.mode = BusinessSoProtector.Mode.SAFE;
         options.functionGranular = true;
+        options.memoryNative = memoryNative;
+        options.forceIncludeBasenames = forceInclude;
         options.recordEvidence = reportOut != null;
         BusinessSoProtector.ProtectResult result =
                 BusinessSoProtector.protectAll(new File(apkDir, "lib"), options);
@@ -765,8 +835,14 @@ public class PackerMain {
                         .put("input_sha256", entry.getValue()[0])
                         .put("output_sha256", entry.getValue()[1]).put("roundtrip_verified", true));
             }
+            org.json.JSONArray coverage = new org.json.JSONArray();
+            for (var group : List.of(result.encrypted, result.skippedPolicy, result.skippedReloc, result.skippedBudget)) {
+                for (var decision : group) coverage.put(new org.json.JSONObject()
+                        .put("path", "lib/" + decision.path()).put("reason", decision.reason)
+                        .put("protected", "encrypted".equals(decision.reason)).put("file_bytes", decision.fileBytes));
+            }
             Files.writeString(reportOut.toPath(), new org.json.JSONObject()
-                    .put("schema_version", 1).put("libraries", files).toString(), StandardCharsets.UTF_8);
+                    .put("schema_version", 1).put("libraries", files).put("coverage", coverage).toString(), StandardCharsets.UTF_8);
         }
         int skipped = result.skippedPolicy.size() + result.skippedReloc.size()
                 + result.skippedBudget.size();

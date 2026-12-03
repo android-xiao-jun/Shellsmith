@@ -659,6 +659,138 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "下载真实发布包，在临时目录安装更新；需要网络与 keytool"]
+    fn 正式更新器替换应用后保留旧配置与可解密证书() {
+        use crate::app_config::AppConfig;
+        use std::{process::Command, time::Duration};
+        use tauri::test::{mock_builder, mock_context, noop_assets};
+        use tauri_plugin_updater::UpdaterExt;
+
+        let (temp, store) = create_store();
+        fs::create_dir_all(store.keystore_dir()).unwrap();
+        let keystore = store.keystore_dir().join("release.p12");
+        let mut data = input(None);
+        data.key_password = data.keystore_password.clone();
+        assert!(Command::new("keytool")
+            .args([
+                "-genkeypair",
+                "-storetype",
+                "PKCS12",
+                "-keyalg",
+                "EC",
+                "-alias",
+                &data.key_alias,
+                "-storepass",
+                &data.keystore_password,
+                "-dname",
+                "CN=Shellsmith update regression",
+                "-validity",
+                "1",
+                "-keystore"
+            ])
+            .arg(&keystore)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let created = store
+            .save_certificate(&data, keystore.to_str().unwrap(), &data.key_alias, None)
+            .unwrap();
+        store.set_default_certificate(Some(&created.id)).unwrap();
+        let config_path = temp.path().join("config.toml");
+        // 旧配置不含新增字段，仍须由真实配置类型读取并保留用户选择。
+        fs::write(&config_path, "locale = \"en\"\ntheme_mode = \"dark\"\n").unwrap();
+        let config_before = fs::read(&config_path).unwrap();
+        let db_before = fs::read(&store.db_path).unwrap();
+        let keystore_before = fs::read(&keystore).unwrap();
+        let bundle = temp.path().join("Shellsmith.app");
+        let executable = bundle.join("Contents/MacOS/mocika-shield");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"isolated installation target").unwrap();
+        let mut context = mock_context(noop_assets());
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        context
+            .config_mut()
+            .plugins
+            .0
+            .insert("updater".into(), config["plugins"]["updater"].clone());
+        let app = mock_builder()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(context)
+            .unwrap();
+        tauri::async_runtime::block_on(async {
+            for version in ["1.10.0", "1.11.0"] {
+                let endpoint = format!("https://github.com/kairowan/Shellsmith/releases/download/v{version}/latest.json");
+                let update = app
+                    .updater_builder()
+                    .target("darwin-aarch64")
+                    .executable_path(&executable)
+                    // 固定安装历史版本作基线；这里只覆盖测试比较器，不改变正式更新策略。
+                    .version_comparator(|_, _| true)
+                    .timeout(Duration::from_secs(600))
+                    .endpoints(vec![endpoint.parse().unwrap()])
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .check()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(update.version, version);
+                let bytes = update.download(|_, _| {}, || {}).await.unwrap();
+                update.install(bytes).unwrap();
+                let plist = Command::new("/usr/libexec/PlistBuddy")
+                    .args(["-c", "Print :CFBundleShortVersionString"])
+                    .arg(bundle.join("Contents/Info.plist"))
+                    .output()
+                    .unwrap();
+                assert!(plist.status.success());
+                assert_eq!(String::from_utf8(plist.stdout).unwrap().trim(), version);
+                assert!(Command::new("codesign")
+                    .args(["--verify", "--deep", "--strict"])
+                    .arg(&bundle)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+                assert_eq!(fs::read(&config_path).unwrap(), config_before);
+                assert_eq!(fs::read(&store.db_path).unwrap(), db_before);
+                assert_eq!(fs::read(&keystore).unwrap(), keystore_before);
+            }
+        });
+        let reopened =
+            CertificateStoreState::new(store.db_path.clone(), store.keystore_dir.clone());
+        initialize_schema(&reopened.open().unwrap()).unwrap();
+        let record = reopened.list_certificates().unwrap().pop().unwrap();
+        assert_eq!(record.keystore_password, data.keystore_password);
+        assert_eq!(record.key_password, data.key_password);
+        assert!(record.is_default);
+        // 不只比对保存的字符串：更新后的凭据必须还能访问证书私钥。
+        assert!(Command::new("keytool")
+            .args([
+                "-certreq",
+                "-alias",
+                &record.key_alias,
+                "-storepass",
+                &record.keystore_password,
+                "-keypass",
+                &record.key_password,
+                "-keystore"
+            ])
+            .arg(&record.keystore_path)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let old_config: AppConfig =
+            toml::from_str(&fs::read_to_string(config_path).unwrap()).unwrap();
+        assert_eq!(old_config.locale, "en");
+        assert_eq!(old_config.theme_mode, "dark");
+    }
+
     #[test]
     fn 更新证书偏好时不覆盖证书材料字段() {
         let (_temp, store) = create_store();

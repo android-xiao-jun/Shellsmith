@@ -51,4 +51,5 @@ static inline int __android_log_print(int, const char*, const char*, ...) { retu
                            b'VMP bad dex', b'VMP argument count mismatch', b'VMP refused by RASP'):
                 assert marker not in binary, '发布版仍携带内部诊断：' + marker.decode()
         subprocess.run([str(exe), 'block-before-init'], check=True, env=env)
+        subprocess.run([str(exe), 'block-without-calls'], check=True, env=env)
         subprocess.run([str(exe), str(temp)], check=True, env=env)

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """采样应用私有目录中的明文 DEX/assets/SO 以及启动/PSS 数据。
 
-要求测试包可调试（run-as 可用），否则只记录无法读取。该脚本不做提取攻击，
-只用于验证明文生命周期和清理路径。
+要求测试包可调试（run-as 可用），否则记录未验证。按内容识别 DEX/ELF 和已知
+加密容器；未命中文件头不证明其他数据没有明文。该脚本不做内存提取攻击。
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -18,38 +19,65 @@ from pathlib import Path
 
 
 def adb(serial: str, *args: str, timeout: int = 60) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["adb", "-s", serial, *args],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    command = ["adb", "-s", serial, *args]
+    try:
+        return subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return subprocess.CompletedProcess(command, 1, "", "采样命令无法执行或超时")
 
 
 def run_as(serial: str, package: str, command: str, timeout: int = 60):
-    return adb(serial, "shell", "run-as", package, "sh", "-c", command, timeout=timeout)
+    # adb shell 会重新拼接参数，须保留远端 sh -c 的单个命令边界。
+    return adb(serial, "shell", "run-as", shlex.quote(package), "sh", "-c", shlex.quote(command), timeout=timeout)
 
 
 def list_plaintext(serial: str, package: str) -> list[dict]:
-    command = (
-        "find . -type f \\( -name '*.dex' -o -name '*.so' -o -name '*.rtap' "
-        "-o -name '*.txt' -o -name '*.bin' \\) -print 2>/dev/null"
-    )
+    command = "find . -type f -print0"
     found = run_as(serial, package, command)
     if found.returncode != 0:
-        return [{"error": found.stderr.strip() or "run-as failed"}]
+        return [{"status": "unverified", "error": found.stderr.strip() or "run-as failed"}]
     results = []
-    for path in sorted({line.strip() for line in found.stdout.splitlines() if line.strip()}):
-        stat = run_as(serial, package, f"stat -c '%s' '{path}' 2>/dev/null")
-        digest = run_as(serial, package, f"sha256sum '{path}' 2>/dev/null")
+    # ponytail: 逐文件采样有 O(n) 次 adb 往返；大目录实测过慢时再批量读取元数据。
+    for path in sorted(set(found.stdout.rstrip('\0').split('\0')) - {""}):
+        quoted = shlex.quote(path)
+        head = run_as(serial, package, f"od -An -tx1 -N8 {quoted}")
+        try:
+            header = bytes.fromhex(head.stdout) if head.returncode == 0 else None
+        except ValueError:
+            header = None
+        if header is None:
+            results.append({"path": path, "status": "unverified", "error": "文件头不可读"})
+            continue
+        kind = "unknown"
+        if len(header) == 8 and header[:4] in (b"dex\n", b"cdex") and header[4:7].isdigit() and header[7] == 0:
+            kind = "dex"
+        elif header.startswith(b"\x7fELF"):
+            kind = "elf"
+        elif header[:4] in (b"SSR1", b"PAS1", b"RTA1", b"PSO2", b"PSOK", b"DEXB"):
+            kind = "encrypted_container"
+        elif header == b"MSNR\0\0\0\x01":
+            kind = "native_reference"
+        elif header == b"MSRR\0\0\0\x01":
+            kind = "recovery_state"
+        if kind == "unknown" and Path(path).suffix not in (".dex", ".so", ".rtap", ".txt", ".bin"):
+            continue
+        stat = run_as(serial, package, f"stat -c '%s' {quoted}")
+        digest = run_as(serial, package, f"sha256sum {quoted}")
         size = None
         if stat.returncode == 0 and stat.stdout.strip().isdigit():
             size = int(stat.stdout.strip())
+        if kind == "native_reference" and size != 40:
+            kind = "unknown"
+        words = digest.stdout.split()
+        sha256 = words[0] if digest.returncode == 0 and words and re.fullmatch(r"[0-9a-fA-F]{64}", words[0]) else None
         results.append(
             {
                 "path": path,
+                "format": kind,
+                "plaintext": True if kind in ("dex", "elf") else False if kind == "encrypted_container" else None,
+                "status": "sampled" if size is not None and sha256 and kind != "unknown" else "unverified",
                 "size_bytes": size,
-                "sha256": digest.stdout.split()[0] if digest.returncode == 0 and digest.stdout else None,
+                "sha256": sha256,
             }
         )
     return results

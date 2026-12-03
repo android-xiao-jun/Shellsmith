@@ -13,6 +13,8 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "third_party/xopprotector/packer/src/main/java"
 PROVENANCE = "META-INF/shellsmith-packer-build.json"
+OWN_CLASSES = ("com/yqsh/", "dev/mocika/shield/loader/ElfMemoryLayout")
+SHARED_SOURCE = ROOT / "shield-stub/src/main/java/dev/mocika/shield/loader/ElfMemoryLayout.java"
 
 
 def digest(entries):
@@ -32,7 +34,7 @@ def dependencies(path):
         for item in jar.infolist():
             name = item.filename
             upper = name.upper()
-            if item.is_dir() or name.startswith("com/yqsh/") or name == PROVENANCE:
+            if item.is_dir() or name.startswith(OWN_CLASSES) or name == PROVENANCE:
                 continue
             if upper == "META-INF/MANIFEST.MF" or upper.endswith((".SF", ".RSA", ".DSA")):
                 continue
@@ -58,6 +60,7 @@ def build(dependency_jar, output):
     if dependency_hash != expected:
         raise ValueError("打包器依赖摘要与锁定值不符；拒绝复用未知依赖")
     sources = {p.relative_to(SOURCE).as_posix(): p.read_bytes() for p in sorted(SOURCE.rglob("*.java"))}
+    sources["dev/mocika/shield/loader/ElfMemoryLayout.java"] = SHARED_SOURCE.read_bytes()
     if not sources:
         raise ValueError("未找到打包器源码")
     javac = shutil.which("javac")
@@ -106,8 +109,9 @@ def build(dependency_jar, output):
 def verify(path):
     with zipfile.ZipFile(path) as jar:
         provenance = json.loads(jar.read(PROVENANCE))
-        compiled = {name: jar.read(name) for name in jar.namelist() if name.startswith("com/yqsh/") and name.endswith(".class")}
+        compiled = {name: jar.read(name) for name in jar.namelist() if name.startswith(OWN_CLASSES) and name.endswith(".class")}
     sources = {p.relative_to(SOURCE).as_posix(): p.read_bytes() for p in SOURCE.rglob("*.java")}
+    sources["dev/mocika/shield/loader/ElfMemoryLayout.java"] = SHARED_SOURCE.read_bytes()
     expected = (ROOT / "third_party/xopprotector/dependencies.sha256").read_text().strip()
     if provenance["schema_version"] != 1 or provenance["sources_sha256"] != digest(sources) or provenance["classes_sha256"] != digest(compiled) or provenance["dependencies_sha256"] != expected or digest(dependencies(path)) != expected:
         raise ValueError("分发 JAR 与源码或依赖锁定不一致，请运行 make build-pvm2")

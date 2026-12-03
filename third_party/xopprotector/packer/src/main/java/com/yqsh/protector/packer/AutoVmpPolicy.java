@@ -4,6 +4,8 @@ import com.android.tools.smali.dexlib2.Opcode;
 import com.android.tools.smali.dexlib2.Opcodes;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
 import com.android.tools.smali.dexlib2.iface.Method;
+import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction;
+import com.android.tools.smali.dexlib2.iface.reference.*;
 import java.util.List;
 import java.util.Locale;
 
@@ -134,8 +136,61 @@ public final class AutoVmpPolicy {
             reason = "playback_compatibility";
         if (reason == null) return null;
         if (method.getImplementation() == null || method.getName().startsWith("<")) return reason;
-        String restriction = independentMethodRestriction(method, "ui_runtime_glue".equals(reason));
+        String restriction = independentMethodRestriction(method, "ui_runtime_glue".equals(reason)
+                || ("data_resource_runtime_glue".equals(reason) && standardValueMethod(owner, method)));
         return restriction == null ? null : reason + ":" + restriction;
+    }
+
+    private static boolean standardValueMethod(ClassDef declaringClass, Method method) {
+        if (!valueType(method.getReturnType()) || method.getParameterTypes().stream()
+                .anyMatch(type -> !valueType(type.toString()))) return false;
+        boolean callsLibrary = false;
+        // ponytail: 仅分析当前方法的值接口与标准库边界，不推断业务调用链；扩展需独立框架回归。
+        for (var instruction : method.getImplementation().getInstructions()) {
+            if (instruction.getOpcode() == Opcode.MONITOR_ENTER || instruction.getOpcode() == Opcode.MONITOR_EXIT) return false;
+            if (!(instruction instanceof ReferenceInstruction referenced)) continue;
+            var reference = referenced.getReference();
+            if (reference instanceof StringReference) continue;
+            if (reference instanceof FieldReference field) {
+                if (instruction.getOpcode() != Opcode.SGET_OBJECT
+                        || !(field.toString().equals("Ljava/util/Locale;->ROOT:Ljava/util/Locale;")
+                        || field.toString().equals("Lkotlin/text/Charsets;->UTF_8:Ljava/nio/charset/Charset;")
+                        || field.toString().equals("Ljava/nio/charset/StandardCharsets;->UTF_8:Ljava/nio/charset/Charset;"))) return false;
+            } else {
+                String owner;
+                if (reference instanceof MethodReference call) {
+                    owner = call.getDefiningClass(); callsLibrary = true;
+                    // 只准入显式字符集的纯编码接口；不放开 java.net 网络能力。
+                    if (((owner.equals("Ljava/net/URLEncoder;") && call.getName().equals("encode"))
+                            || (owner.equals("Ljava/net/URLDecoder;") && call.getName().equals("decode")))
+                            && call.getParameterTypes().equals(List.of("Ljava/lang/String;", "Ljava/lang/String;"))
+                            && call.getReturnType().equals("Ljava/lang/String;")) continue;
+                    // ponytail: 只放行同类私有值辅助方法，调用仍走原 ART 入口；不推断业务调用图。
+                    if (owner.equals(declaringClass.getType()) && valueType(call.getReturnType())
+                            && call.getParameterTypes().stream().allMatch(type -> valueType(type.toString()))) {
+                        boolean privateHelper = false;
+                        for (Method candidate : declaringClass.getMethods()) {
+                            if ((candidate.getAccessFlags() & 0x2) != 0
+                                    && candidate.toString().equals(call.toString())) privateHelper = true;
+                        }
+                        if (privateHelper) continue;
+                    }
+                }
+                else if (reference instanceof TypeReference type) { owner = type.getType(); }
+                else return false;
+                if (!owner.matches("\\[*[ZBCSIJFD]") && !owner.equals("[Ljava/lang/String;")
+                        && !owner.equals("[Ljava/lang/Object;")
+                        && !owner.startsWith("Ljava/lang/") && !owner.startsWith("Ljava/util/")
+                        && !owner.startsWith("Ljava/security/") && !owner.startsWith("Ljavax/crypto/")
+                        && !owner.startsWith("Lkotlin/text/") && !owner.startsWith("Lkotlin/collections/")
+                        && !owner.startsWith("Lkotlin/jvm/internal/")) return false;
+            }
+        }
+        return callsLibrary;
+    }
+
+    private static boolean valueType(String type) {
+        return type.matches("\\[?[ZBCSIJFD]|Ljava/lang/String;");
     }
 
     private static String independentMethodRestriction(Method method, boolean component) {
