@@ -34,7 +34,7 @@ A desktop GUI is available for Windows, macOS, and Linux, with Chinese and Engli
 - **Android SO protection** encrypts eligible function regions in application `.so` files packaged in an APK or AAB in strict mode. See [Android SO Protection](#android-so-protection).
 - **iOS source protection:** modify an isolated working copy with Swift Confidential and freeRASP, then archive, export, and verify it with `xcodebuild`. The original project is left unchanged.
 - **Integrated signing:** import, create, and manage certificates; sign protected output automatically or sign an APK independently.
-- **Channel packages:** stamp Walle-compatible channel identifiers onto signed APKs and produce `input_<channel>.apk` without an external JDK or walle-cli. See [Channel packaging and Android integration](docs/design/channel-packaging.md) (Chinese).
+- **Multi-channel packaging:** stamp Walle-compatible channel identifiers onto signed APKs and produce `input_<channel>.apk` without an external JDK or walle-cli. See [Multi-channel packaging and Android integration](docs/design/channel-packaging.md) (Chinese).
 - **Preflight checks and diagnostics:** inspect signatures, existing protection, system requirements, and ABIs; on failure, show a sanitized summary that can be previewed before submission.
 - **Reusable settings:** remember protection options and the certificate choice, customize output directory and filename, and freeze each task's configuration.
 - **Installation compatibility:** handle APK ZIP alignment and common native-library cases, with separate standard and Android 4.4 industrial modes.
@@ -81,7 +81,7 @@ For an AAB, select **Strict (PVM2 + PAS2 + PSO4)** under **AAB · Google Play**.
 
 APK repackaging preserves the original `android:extractNativeLibs` setting. When explicitly set to `false`, packaged `.so` files are stored uncompressed and aligned to 16 KB in the ZIP. Each library's ELF segments still need to meet the target device's alignment requirements. [Native library packaging](docs/design/internals.md#native-打包与任务别名)
 
-**Protection for standalone SO files and Android project `jniLibs` directories is in development** and is unavailable in the 1.11.0 release.
+**Protection for standalone SO files and Android project `jniLibs` directories is in development** and is unavailable in the current release (v1.12.0).
 
 ### iOS Quick Start
 
@@ -275,7 +275,7 @@ The iOS balanced and strict profiles integrate freeRASP directly into the target
 | Topic | Documentation |
 |---|---|
 | GUI, certificates, configuration locations, and CLI | [Usage guide](docs/usage.md) |
-| Channel packaging, V2/V3 constraints, and Android integration | [Channel packaging](docs/design/channel-packaging.md) (Chinese) |
+| Multi-channel packaging, V2/V3 constraints, and Android integration | [Multi-channel packaging](docs/design/channel-packaging.md) (Chinese) |
 | MCP server and agent integration | [MCP server](docs/mcp.md) (Chinese) |
 | Installation and runtime problems | [Troubleshooting](docs/ops/troubleshooting.md) |
 | Source builds | [Build guide](docs/ops/build.md), [environment requirements](docs/ops/build.md#开发环境) |
