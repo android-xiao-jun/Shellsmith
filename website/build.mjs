@@ -11,7 +11,7 @@ const { renderToStaticMarkup } = requireGui('react-dom/server');
 const { default: Markdown } = await import(pathToFileURL(requireGui.resolve('react-markdown')));
 const { default: remarkGfm } = await import(pathToFileURL(requireGui.resolve('remark-gfm')));
 export const base = '/Shellsmith/';
-const repository = 'https://github.com/kairowan/Shellsmith';
+const repository = 'https://github.com/android-xiao-jun/Shellsmith';
 export const output = path.join(root, 'target/website');
 const escape = (value) => String(value).replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const textOf = (node) => node.value ?? node.alt ?? (node.children ?? []).map(textOf).join('');
@@ -25,7 +25,7 @@ export const groups = [
   ]],
   ['保护与授权', [
     ['docs/native-so.md', 'Android SO 加固'],
-    ['docs/design/channel-packaging.md', '渠道包写入'],
+    ['docs/design/channel-packaging.md', '多渠道打包'],
     ['docs/design/ios-hardening.md', 'iOS 工程接入'], ['docs/design/byos-key-server.md', 'BYOS 密钥服务'],
     ['docs/design/protected-resource-protocol.md', '业务资源保护'],
     ['docs/design/byos-risk-events-v2.md', '风险事件与撤销'],
@@ -97,7 +97,7 @@ export function renderDocument(markdown, source) {
 }
 
 export async function build() {
-  const response = await fetch('https://api.github.com/repos/kairowan/Shellsmith/releases/latest', {
+  const response = await fetch('https://api.github.com/repos/android-xiao-jun/Shellsmith/releases/latest', {
     headers: process.env.GITHUB_TOKEN ? { Authorization: 'Bearer ' + process.env.GITHUB_TOKEN } : {},
     signal: AbortSignal.timeout(15000),
   });
@@ -176,8 +176,8 @@ export async function build() {
     { TITLE: '页面未找到 · Shellsmith', DESCRIPTION: '返回 Shellsmith 官网或搜索文档。', CANONICAL: base, BODY_CLASS: 'error-page', DOC_ACTIVE: '' },
   ));
   await writeFile(path.join(output, 'sitemap.xml'), '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' +
-    pages.map((url) => '<url><loc>https://kairowan.github.io' + url + '</loc></url>').join('') + '</urlset>');
-  await writeFile(path.join(output, 'robots.txt'), 'User-agent: *\nAllow: /\nSitemap: https://kairowan.github.io/Shellsmith/sitemap.xml\n');
+    pages.map((url) => '<url><loc>https://android-xiao-jun.github.io' + url + '</loc></url>').join('') + '</urlset>');
+  await writeFile(path.join(output, 'robots.txt'), 'User-agent: *\nAllow: /\nSitemap: https://android-xiao-jun.github.io/Shellsmith/sitemap.xml\n');
   const size = await stat(path.join(output, 'search.json'));
   console.log('网站生成完成：' + pages.length + ' 个页面，' + search.length + ' 个搜索段落（' + Math.round(size.size / 1024) + ' KiB），输出 target/website');
 }

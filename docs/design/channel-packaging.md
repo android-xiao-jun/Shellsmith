@@ -1,8 +1,8 @@
-# 渠道包写入设计
+# 多渠道打包设计
 
 ## 目标
 
-给已加固并签名的 APK 批量写入 Walle 兼容渠道号，产出 `原文件名_渠道名.apk`。实现位于 `crates/shield-core/src/channel.rs`，不依赖 JDK、walle-cli 或按平台分发的 JDK，CLI 与 GUI 共用同一套逻辑。
+多渠道打包指一次加固签名后，按分发渠道批量产出可独立安装的 APK。给已加固并签名的 APK 批量写入 Walle 兼容渠道号，产出 `原文件名_渠道名.apk`，供应用市场、推广投放或企业分发区分来源。实现位于 `crates/shield-core/src/channel.rs`，不依赖 JDK、walle-cli 或按平台分发的 JDK，CLI 与 GUI 共用同一套逻辑。
 
 ## 数据格式
 

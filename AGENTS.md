@@ -132,7 +132,7 @@ GUI 自动维护的应用级配置固定使用 `config.toml`。证书列表、�
 
 ### 仓库关系
 
-本项目为开源仓库，远程地址统一为 `git@github.com:kairowan/Shellsmith.git`。
+本项目 fork 自上游 `kairowan/Shellsmith`，当前远程地址统一为 `git@github.com:android-xiao-jun/Shellsmith.git`（origin），上游保留为 `https://github.com/kairowan/Shellsmith.git`（upstream）。
 
 发布时通过 GitHub Actions 或本地发布脚本生成构建产物，并上传到同一仓库的 GitHub Releases。
 
@@ -142,19 +142,19 @@ GUI 自动维护的应用级配置固定使用 `config.toml`。证书列表、�
 
 | 仓库 | description |
 |------|-------------|
-| `kairowan/Shellsmith`（GitHub） | `Android 与 iOS 应用加固工具 · Android and iOS app hardening` |
+| `android-xiao-jun/Shellsmith`（GitHub） | `Android 与 iOS 应用加固工具 · Android and iOS app hardening` |
 
 ### Homepage URL
 
 | 仓库 | homepage |
 |------|----------|
-| `kairowan/Shellsmith` | `https://kairowan.github.io/Shellsmith/`；官网与文档站复用现有 `docs/`，下载指向 GitHub Releases，不另存一套文档正文 |
+| `android-xiao-jun/Shellsmith` | `https://android-xiao-jun.github.io/Shellsmith/`；官网与文档站复用现有 `docs/`，下载指向 GitHub Releases，不另存一套文档正文 |
 
 ### Topics
 
 | 仓库 | topics |
 |------|--------|
-| `kairowan/Shellsmith` | `android` `ios` `mobile-security` `rust` `tauri` `react` `apk-protection` `rasp` `app-hardening` |
+| `android-xiao-jun/Shellsmith` | `android` `ios` `mobile-security` `rust` `tauri` `react` `apk-protection` `rasp` `app-hardening` |
 
 ---
 

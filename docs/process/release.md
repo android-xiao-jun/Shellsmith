@@ -2,7 +2,7 @@
 
 ## 官网与文档站
 
-公开入口为 <https://kairowan.github.io/Shellsmith/>，文档在 `/Shellsmith/docs/`。`.github/workflows/pages.yml` 在官网或文档变更、正式版本发布时生成并部署网站；PR 只构建和检查，不发布。仓库 GitHub Pages 使用 GitHub Actions 作为发布来源。
+公开入口为 <https://android-xiao-jun.github.io/Shellsmith/>，文档在 `/Shellsmith/docs/`。`.github/workflows/pages.yml` 在官网或文档变更、正式版本发布时生成并部署网站；PR 只构建和检查，不发布。仓库 GitHub Pages 使用 GitHub Actions 作为发布来源。
 
 网站复用桌面前端已安装的 React Markdown 与 GFM 渲染依赖。正文只维护在 `docs/`，在 `website/build.mjs` 中维护导航分组；下载链接从最新正式 Release 的实际资产生成。新文档没有加入导航、站内链接或锚点失效时，检查会阻止部署。
 
@@ -103,7 +103,7 @@ Pull Request 合并前必须通过以下 CI 检查：
 
 ### 应用内更新发布约束
 
-- 自 v1.4.5 起复用 [Tauri 官方更新器](https://v2.tauri.app/plugin/updater/)，固定读取 `https://github.com/kairowan/Shellsmith/releases/latest/download/latest.json`，不需要单独后台。
+- 自 v1.4.5 起复用 [Tauri 官方更新器](https://v2.tauri.app/plugin/updater/)，固定读取 `https://github.com/android-xiao-jun/Shellsmith/releases/latest/download/latest.json`，不需要单独后台。
 - 首次发布前生成专用更新签名密钥，把私钥设为 GitHub Actions Secret `TAURI_SIGNING_PRIVATE_KEY`，公钥放 `tauri.conf.json`。私钥必须另行安全备份，不能提交仓库或放进安装包；丢失后旧客户端无法信任新密钥。当前私钥无口令，CI 设置空的 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
 - 发布脚本要求提供该环境变量（可为密钥文件路径），Tauri CLI 使用 2.11.5。普通开发构建无需私钥；仅做本地打包测试时可传 `--config '{"bundle":{"createUpdaterArtifacts":false}}'`，不得用这种构建覆盖正式更新产物。
 - macOS 在最终应用签名后重新生成 `.app.tar.gz` 并签名；Windows 上传 NSIS `.exe` 和 `.sig`；Linux 上传 AppImage 和 `.sig`。macOS universal 包同时服务两种架构。
@@ -372,4 +372,4 @@ Rust 单元测试可以覆盖暂存提交和恢复逻辑；Windows 文件占用�
 | macOS（Tauri） | `Shellsmith_X.Y.Z_macos_universal.dmg`、`macos-tauri-checksums-sha256.txt` |
 | Windows | `Shellsmith_X.Y.Z_windows_x64_setup.exe`、`windows-checksums-sha256.txt` |
 
-> 发布仓库：`kairowan/Shellsmith`（源码与 Release 包同仓库维护）
+> 发布仓库：`android-xiao-jun/Shellsmith`（源码与 Release 包同仓库维护）

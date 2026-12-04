@@ -15,7 +15,7 @@ assert.equal(rewriteLink('../README.md', 'docs/usage.md'), base);
 assert.equal(rewriteLink('https://example.com/help', 'docs/usage.md'), 'https://example.com/help');
 assert.equal(rewriteLink('javascript:alert(1)', 'docs/usage.md'), undefined);
 assert.equal(rewriteLink('file:///private/key', 'docs/usage.md'), undefined);
-assert.match(rewriteLink('../../scripts/build-stub.sh', 'docs/ops/build.md'), /^https:\/\/github.com\/kairowan\/Shellsmith\/blob\/main\/scripts\/build-stub.sh$/);
+assert.match(rewriteLink('../../scripts/build-stub.sh', 'docs/ops/build.md'), /^https:\/\/github.com\/android-xiao-jun\/Shellsmith\/blob\/main\/scripts\/build-stub.sh$/);
 
 async function filesIn(directory) {
   const entries = await readdir(directory, { withFileTypes: true });
@@ -38,7 +38,7 @@ for (const [file, text] of html) {
   assert.match(text, /<html lang="zh-CN">/);
   assert.doesNotMatch(text, /\{\{[A-Z_]+\}\}/);
   assert.equal([...text.matchAll(/<main\b/g)].length, 1, '页面只应有一个 main：' + file);
-  const origin = 'https://kairowan.github.io';
+  const origin = 'https://android-xiao-jun.github.io';
   const sourceUrl = origin + base + path.relative(output, file).split(path.sep).join('/').replace(/index\.html$/, '');
   for (const match of text.matchAll(/<(?:a|link|script|img)\b[^>]*?\b(?:href|src)="([^"]+)"/g)) {
     const url = new URL(decode(match[1]), sourceUrl);
@@ -56,7 +56,7 @@ for (const [file, text] of html) {
 const search = JSON.parse(await readFile(path.join(output, 'search.json'), 'utf8'));
 assert.ok(search.length > 100);
 for (const entry of search) {
-  const url = new URL(entry.url, 'https://kairowan.github.io');
+  const url = new URL(entry.url, 'https://android-xiao-jun.github.io');
   const target = path.join(output, url.pathname.slice(base.length), 'index.html');
   assert.ok(ids.get(target)?.has(decodeURIComponent(url.hash.slice(1))), '搜索结果必须定位到现有段落：' + entry.url);
 }
