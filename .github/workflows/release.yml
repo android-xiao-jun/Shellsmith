@@ -302,7 +302,7 @@ jobs:
   macos-tauri:
     name: macOS Tauri 发布包
     needs: prepare
-    runs-on: macos-15
+    runs-on: macos-14
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
 
