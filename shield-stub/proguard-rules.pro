@@ -77,6 +77,7 @@
     static native java.nio.ByteBuffer[] s(android.content.Context, byte[]);
     static native boolean t(android.content.Context, byte[]);
     static native int aa(android.content.Context, byte[], java.lang.String);
+    static native byte[] ab(java.lang.String, byte[]);
     static native void y(int);
     static native byte[] z(byte[], int);
 }

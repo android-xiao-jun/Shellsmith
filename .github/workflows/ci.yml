@@ -428,6 +428,9 @@ jobs:
       - name: 构建 shield-stub
         run: make build-stub build-byos build-byos-play
 
+      - name: 检查 BYOS JNI 混淆契约
+        run: python3 tests/scripts/check-byos-jni.py
+
       - name: 上传 resources.zip
         uses: actions/upload-artifact@v7
         with:
