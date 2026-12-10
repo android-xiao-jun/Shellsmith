@@ -4,7 +4,7 @@ version = "1.4.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Shellsmith iOS 工程检查、保护接入、归档与签名验证核心"
-repository = "https://github.com/kairowan/Shellsmith"
+repository = "https://github.com/android-xiao-jun/Shellsmith"
 
 [dependencies]
 anyhow = "1"

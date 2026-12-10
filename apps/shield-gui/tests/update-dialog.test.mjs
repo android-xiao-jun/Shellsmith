@@ -19,11 +19,11 @@ test("更新说明渲染标题、列表、强调及 GitHub 裸链接，隐藏发
 * **新增** iOS 本机依赖缓存
 * 修复 \`ShellsmithRuntime\`
 
-**Full Changelog**: https://github.com/kairowan/Shellsmith/compare/v1.4.5...v1.5.0`);
+**Full Changelog**: https://github.com/android-xiao-jun/Shellsmith/compare/v1.4.5...v1.5.0`);
   assert.match(html, /<h3>其他变更<\/h3>/);
   assert.match(html, /<ul>\s*<li><strong>新增<\/strong>/);
   assert.match(html, /<code>ShellsmithRuntime<\/code>/);
-  assert.match(html, /<a href="https:\/\/github.com\/kairowan\/Shellsmith\/compare\/v1.4.5\.\.\.v1.5.0">/);
+  assert.match(html, /<a href="https:\/\/github.com\/android-xiao-jun\/Shellsmith\/compare\/v1.4.5\.\.\.v1.5.0">/);
   assert.doesNotMatch(html, /Release notes generated|###|\*\*Full Changelog/);
 });
 
@@ -42,7 +42,7 @@ test("不执行原始 HTML，不加载外部图片，不开放非官方或危险
 
 ![示意图](https://example.com/track)
 
-[危险](javascript:alert%281%29) [本地](file:///tmp/test) [伪装](https://github.com/kairowan/Shellsmith.evil/) [站外](https://example.com)`);
+[危险](javascript:alert%281%29) [本地](file:///tmp/test) [伪装](https://github.com/android-xiao-jun/Shellsmith.evil/) [站外](https://example.com)`);
   assert.doesNotMatch(html, /<script|<img|onerror|href=|src=/);
   assert.match(html, /示意图/);
 });

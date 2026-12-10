@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-DEFAULT_REPOSITORY = "kairowan/Shellsmith"
+DEFAULT_REPOSITORY = "android-xiao-jun/Shellsmith"
 
 
 def generate_manifest(

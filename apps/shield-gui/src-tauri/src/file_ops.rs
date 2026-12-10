@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use url::Url;
 
 /// 只允许打开的仓库路径前缀（GitHub 上的 Shellsmith 官方仓库）。
-const ALLOWED_REPO_PATH: &str = "/kairowan/Shellsmith";
+const ALLOWED_REPO_PATH: &str = "/android-xiao-jun/Shellsmith";
 /// 链接长度上限，避免异常输入进入系统处理程序。
 const MAX_URL_LENGTH: usize = 2048;
 
@@ -60,12 +60,12 @@ pub(crate) fn open_url(url: String) -> Result<(), String> {
 
 /// 校验白名单并返回规范化的链接。
 ///
-/// 只允许 `https://github.com/kairowan/Shellsmith` 及其子路径，且链接字符必须落在
+/// 只允许 `https://github.com/android-xiao-jun/Shellsmith` 及其子路径，且链接字符必须落在
 /// 保守白名单内。
 ///
 /// 这里必须做**结构化解析 + 字符白名单**，不能只比较字符串前缀：早先的实现只比前缀，
 /// 且 Windows 分支把原始字符串交给 `cmd /c start` 解析，于是
-/// `https://github.com/kairowan/Shellsmith/&calc.exe` 里的 `&` 会被 cmd 当作命令分隔符，
+/// `https://github.com/android-xiao-jun/Shellsmith/&calc.exe` 里的 `&` 会被 cmd 当作命令分隔符，
 /// 点击更新说明中的这类链接即可在本机执行任意程序。
 ///
 /// 两点配套约束：
@@ -172,8 +172,8 @@ mod tests {
 
     #[test]
     fn 只允许打开项目_github_链接() {
-        assert!(canonical_allowed_url("https://github.com/kairowan/Shellsmith/releases").is_ok());
-        assert!(canonical_allowed_url("http://github.com/kairowan/Shellsmith").is_err());
+        assert!(canonical_allowed_url("https://github.com/android-xiao-jun/Shellsmith/releases").is_ok());
+        assert!(canonical_allowed_url("http://github.com/android-xiao-jun/Shellsmith").is_err());
         assert!(canonical_allowed_url("https://github.com/other/repo").is_err());
     }
 
@@ -181,19 +181,19 @@ mod tests {
     fn 拒绝_windows_命令分隔符注入() {
         // 修复前可在 Windows 上执行任意程序的载荷：`&` 直接进入 cmd 命令行。
         // 现在既不再经过 shell，字符白名单也会直接拒绝它。
-        assert!(canonical_allowed_url("https://github.com/kairowan/Shellsmith/&calc.exe").is_err());
+        assert!(canonical_allowed_url("https://github.com/android-xiao-jun/Shellsmith/&calc.exe").is_err());
         for payload in [
-            "https://github.com/kairowan/Shellsmith/&calc.exe",
-            "https://github.com/kairowan/Shellsmith/|whoami",
-            "https://github.com/kairowan/Shellsmith/^calc",
-            "https://github.com/kairowan/Shellsmith/%COMSPEC%",
-            "https://github.com/kairowan/Shellsmith/\" & calc",
-            "https://github.com/kairowan/Shellsmith/`calc`",
-            "https://github.com/kairowan/Shellsmith/\\calc",
-            "https://github.com/kairowan/Shellsmith/;calc",
-            "https://github.com/kairowan/Shellsmith/$HOME",
-            "https://github.com/kairowan/Shellsmith/\ncalc",
-            "https://github.com/kairowan/Shellsmith/ calc",
+            "https://github.com/android-xiao-jun/Shellsmith/&calc.exe",
+            "https://github.com/android-xiao-jun/Shellsmith/|whoami",
+            "https://github.com/android-xiao-jun/Shellsmith/^calc",
+            "https://github.com/android-xiao-jun/Shellsmith/%COMSPEC%",
+            "https://github.com/android-xiao-jun/Shellsmith/\" & calc",
+            "https://github.com/android-xiao-jun/Shellsmith/`calc`",
+            "https://github.com/android-xiao-jun/Shellsmith/\\calc",
+            "https://github.com/android-xiao-jun/Shellsmith/;calc",
+            "https://github.com/android-xiao-jun/Shellsmith/$HOME",
+            "https://github.com/android-xiao-jun/Shellsmith/\ncalc",
+            "https://github.com/android-xiao-jun/Shellsmith/ calc",
         ] {
             assert!(
                 canonical_allowed_url(payload).is_err(),
@@ -205,30 +205,30 @@ mod tests {
     #[test]
     fn 规范形式只包含白名单字符() {
         let canonical =
-            canonical_allowed_url("https://github.com/kairowan/Shellsmith/releases/tag/v1.6.3")
+            canonical_allowed_url("https://github.com/android-xiao-jun/Shellsmith/releases/tag/v1.6.3")
                 .unwrap();
         assert!(canonical.chars().all(is_safe_url_char), "{canonical}");
     }
 
     #[test]
     fn 拒绝其他主机协议端口与相似前缀() {
-        assert!(canonical_allowed_url("https://github.com.evil.test/kairowan/Shellsmith").is_err());
-        assert!(canonical_allowed_url("https://github.com:8443/kairowan/Shellsmith").is_err());
+        assert!(canonical_allowed_url("https://github.com.evil.test/android-xiao-jun/Shellsmith").is_err());
+        assert!(canonical_allowed_url("https://github.com:8443/android-xiao-jun/Shellsmith").is_err());
         assert!(canonical_allowed_url("javascript:alert(1)").is_err());
         assert!(canonical_allowed_url("file:///etc/passwd").is_err());
-        // 相似前缀不能通过：`/kairowan/Shellsmith-evil` 不是仓库子路径。
-        assert!(canonical_allowed_url("https://github.com/kairowan/Shellsmith-evil").is_err());
+        // 相似前缀不能通过：`/android-xiao-jun/Shellsmith-evil` 不是仓库子路径。
+        assert!(canonical_allowed_url("https://github.com/android-xiao-jun/Shellsmith-evil").is_err());
         // 用户信息段会被 URL 解析丢弃，但这里仍要求主机精确匹配，故含用户信息的形式同样拒绝。
-        assert!(canonical_allowed_url("https://github.com@evil.test/kairowan/Shellsmith").is_err());
+        assert!(canonical_allowed_url("https://github.com@evil.test/android-xiao-jun/Shellsmith").is_err());
         assert!(canonical_allowed_url("").is_err());
     }
 
     #[test]
     fn 保留仓库子路径与查询片段() {
         let canonical =
-            canonical_allowed_url("https://github.com/kairowan/Shellsmith/issues/17?foo=bar#top")
+            canonical_allowed_url("https://github.com/android-xiao-jun/Shellsmith/issues/17?foo=bar#top")
                 .unwrap();
-        assert!(canonical.starts_with("https://github.com/kairowan/Shellsmith/issues/17"));
-        assert!(canonical_allowed_url("https://github.com/kairowan/Shellsmith").is_ok());
+        assert!(canonical.starts_with("https://github.com/android-xiao-jun/Shellsmith/issues/17"));
+        assert!(canonical_allowed_url("https://github.com/android-xiao-jun/Shellsmith").is_ok());
     }
 }

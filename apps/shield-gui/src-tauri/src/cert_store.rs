@@ -723,7 +723,7 @@ mod tests {
             .unwrap();
         tauri::async_runtime::block_on(async {
             for version in ["1.10.0", "1.11.0"] {
-                let endpoint = format!("https://github.com/kairowan/Shellsmith/releases/download/v{version}/latest.json");
+                let endpoint = format!("https://github.com/android-xiao-jun/Shellsmith/releases/download/v{version}/latest.json");
                 let update = app
                     .updater_builder()
                     .target("darwin-aarch64")

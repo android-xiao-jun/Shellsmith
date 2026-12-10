@@ -64,7 +64,7 @@ class ProjectStatsTests(unittest.TestCase):
         self.assertEqual(snapshot["totals"]["downloads"], 9)
         self.assertEqual(snapshot["totals"]["platform_downloads"]["Windows"], 9)
 
-        history = {"schema_version": 1, "repository": "kairowan/Shellsmith", "snapshots": []}
+        history = {"schema_version": 1, "repository": "android-xiao-jun/Shellsmith", "snapshots": []}
         merge_snapshot(history, snapshot)
         changed = json.loads(json.dumps(snapshot))
         changed["totals"]["downloads"] = 10
@@ -82,7 +82,7 @@ class ProjectStatsTests(unittest.TestCase):
         snapshot = build_snapshot(payload, datetime(2026, 7, 10, tzinfo=timezone.utc))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            history = load_history(root / "missing.json", "kairowan/Shellsmith")
+            history = load_history(root / "missing.json", "android-xiao-jun/Shellsmith")
             merge_snapshot(history, snapshot)
             write_outputs(history, root)
             self.assertTrue((root / "data/history.json").exists())
@@ -138,7 +138,7 @@ class ProjectStatsTests(unittest.TestCase):
         snapshot = build_snapshot(payload, datetime(2026, 7, 10, tzinfo=timezone.utc))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            history = load_history(root / "missing.json", "kairowan/Shellsmith")
+            history = load_history(root / "missing.json", "android-xiao-jun/Shellsmith")
             merge_snapshot(history, snapshot)
             write_outputs(history, root)
             saved = json.loads((root / "data/history.json").read_text(encoding="utf-8"))

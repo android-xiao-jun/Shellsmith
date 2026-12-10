@@ -19,7 +19,7 @@ export const UpdateReleaseNotes = memo(function UpdateReleaseNotes({ notes, onEr
       skipHtml
       components={{
         // ponytail: 沿用桌面端官方仓库链接白名单；外部图片只显示替代文本，不自动加载。
-        a: ({ href, children }) => href && /^https:\/\/github\.com\/kairowan\/Shellsmith(?:\/|$)/.test(href)
+        a: ({ href, children }) => href && /^https:\/\/github\.com\/android-xiao-jun\/Shellsmith(?:\/|$)/.test(href)
           ? <a href={href} onClick={(event) => {
             event.preventDefault();
             void api.openUrl(href).catch((failure) => onError(String(failure)));

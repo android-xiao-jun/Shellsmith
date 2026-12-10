@@ -5,7 +5,7 @@ edition = "2021"
 authors = ["MocikaDev"]
 license = "MIT OR Apache-2.0"
 description = "Shellsmith 核心加固与签名能力"
-repository = "https://github.com/kairowan/Shellsmith"
+repository = "https://github.com/android-xiao-jun/Shellsmith"
 
 [dependencies]
 anyhow = "1.0"

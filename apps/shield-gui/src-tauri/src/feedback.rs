@@ -10,7 +10,7 @@ use std::time::Duration;
 
 const FEEDBACK_URL: &str =
     "https://mocika-shield-stats-api.xuechao-suo.workers.dev/reports/feedback";
-const ISSUE_NEW_URL: &str = "https://github.com/kairowan/Shellsmith/issues/new";
+const ISSUE_NEW_URL: &str = "https://github.com/android-xiao-jun/Shellsmith/issues/new";
 const SCHEMA_VERSION: u32 = 1;
 const MAX_TITLE: usize = 120;
 const MAX_FIELD: usize = 8000;
@@ -699,7 +699,7 @@ mod tests {
     #[test]
     fn 回执必须指向本仓库的_https_地址() {
         let good: FeedbackReceipt = serde_json::from_str(
-            r#"{"number":12,"url":"https://github.com/kairowan/Shellsmith/issues/12"}"#,
+            r#"{"number":12,"url":"https://github.com/android-xiao-jun/Shellsmith/issues/12"}"#,
         )
         .unwrap();
         assert_eq!(good.number, 12);

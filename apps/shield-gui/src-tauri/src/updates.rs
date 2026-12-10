@@ -252,7 +252,7 @@ fn manual_download_url(version: &str, target_os: &str) -> Option<String> {
         _ => return None,
     };
     Some(format!(
-        "https://github.com/kairowan/Shellsmith/releases/download/v{version}/{asset}"
+        "https://github.com/android-xiao-jun/Shellsmith/releases/download/v{version}/{asset}"
     ))
 }
 
@@ -288,7 +288,7 @@ pub(crate) async fn check_update_impl(app: &tauri::AppHandle) -> Result<UpdateCh
         &update.current_version,
         &update.version,
         Some(format!(
-            "https://github.com/kairowan/Shellsmith/releases/tag/v{}",
+            "https://github.com/android-xiao-jun/Shellsmith/releases/tag/v{}",
             update.version
         )),
     );
@@ -325,7 +325,7 @@ pub(crate) async fn install_update(
         return Err(format!(
             "{reason}也可以直接下载安装包手动覆盖安装：{}",
             manual_download_url(&version, std::env::consts::OS).unwrap_or_else(|| {
-                "https://github.com/kairowan/Shellsmith/releases/latest".to_string()
+                "https://github.com/android-xiao-jun/Shellsmith/releases/latest".to_string()
             })
         ));
     }
@@ -643,7 +643,7 @@ mod tests {
 
     #[test]
     fn release_url_preserved() {
-        let url = "https://github.com/kairowan/Shellsmith/releases/tag/v1.0.1";
+        let url = "https://github.com/android-xiao-jun/Shellsmith/releases/tag/v1.0.1";
         let r = compare_semver("1.0.0", "1.0.1", Some(url.into()));
         assert_eq!(r.release_url.as_deref(), Some(url));
     }
@@ -661,16 +661,16 @@ mod tests {
     fn 直连安装包地址与发布资产命名一致() {
         assert_eq!(
             manual_download_url("1.5.1", "macos").as_deref(),
-            Some("https://github.com/kairowan/Shellsmith/releases/download/v1.5.1/Shellsmith_1.5.1_macos_universal.dmg")
+            Some("https://github.com/android-xiao-jun/Shellsmith/releases/download/v1.5.1/Shellsmith_1.5.1_macos_universal.dmg")
         );
         assert_eq!(
             manual_download_url("1.5.1", "windows").as_deref(),
-            Some("https://github.com/kairowan/Shellsmith/releases/download/v1.5.1/Shellsmith_1.5.1_windows_x64_setup.exe")
+            Some("https://github.com/android-xiao-jun/Shellsmith/releases/download/v1.5.1/Shellsmith_1.5.1_windows_x64_setup.exe")
         );
         // deb 安装走不到应用内更新，给它 deb 包才是有用的产物。
         assert_eq!(
             manual_download_url("1.5.1", "linux").as_deref(),
-            Some("https://github.com/kairowan/Shellsmith/releases/download/v1.5.1/Shellsmith_1.5.1_linux_amd64.deb")
+            Some("https://github.com/android-xiao-jun/Shellsmith/releases/download/v1.5.1/Shellsmith_1.5.1_linux_amd64.deb")
         );
         assert_eq!(manual_download_url("1.5.1", "freebsd"), None);
     }

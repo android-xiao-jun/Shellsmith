@@ -12,7 +12,7 @@ import {
 } from "./feedback.js";
 import worker from "./index.js";
 
-const ISSUE_URL = "https://api.github.com/repos/kairowan/Shellsmith/issues";
+const ISSUE_URL = "https://api.github.com/repos/android-xiao-jun/Shellsmith/issues";
 const NOW = new Date("2026-09-24T12:37:45.000Z");
 
 function validBug(overrides = {}) {
@@ -63,7 +63,7 @@ function createFakeDb({ windowCount = 0, dayCount = 0, failOnPrepare = false } =
 function createFakeFetch({
   ok = true,
   status = 201,
-  payload = { number: 12, html_url: "https://github.com/kairowan/Shellsmith/issues/12" },
+  payload = { number: 12, html_url: "https://github.com/android-xiao-jun/Shellsmith/issues/12" },
   throwOnCall = false,
 } = {}) {
   const calls = [];
@@ -102,7 +102,7 @@ test("合法缺陷反馈创建 issue 并原样透传客户端正文", async () =
   assert.equal(response.status, 201);
   assert.deepEqual(await response.json(), {
     number: 12,
-    url: "https://github.com/kairowan/Shellsmith/issues/12",
+    url: "https://github.com/android-xiao-jun/Shellsmith/issues/12",
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, ISSUE_URL);

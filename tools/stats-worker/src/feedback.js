@@ -11,7 +11,7 @@ export const MAX_FEEDBACK_BYTES = 32768;
 export const MAX_FEEDBACK_BODY_LENGTH = 24000;
 export const MAX_FEEDBACK_TITLE_LENGTH = 120;
 export const FEEDBACK_MARKER = "<!-- shellsmith-feedback:v1 -->";
-export const FEEDBACK_ISSUE_ENDPOINT = "https://api.github.com/repos/kairowan/Shellsmith/issues";
+export const FEEDBACK_ISSUE_ENDPOINT = "https://api.github.com/repos/android-xiao-jun/Shellsmith/issues";
 export const FEEDBACK_UNAVAILABLE_ERROR = "反馈服务暂时不可用";
 export const FEEDBACK_RATE_LIMITED_ERROR = "提交过于频繁，请稍后再试";
 // 同一指纹 10 分钟内最多 1 次，一天最多 20 次。

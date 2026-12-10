@@ -81,7 +81,7 @@ For an AAB, select **Strict (PVM2 + PAS2 + PSO4)** under **AAB · Google Play**.
 
 APK repackaging preserves the original `android:extractNativeLibs` setting. When explicitly set to `false`, packaged `.so` files are stored uncompressed and aligned to 16 KB in the ZIP. Each library's ELF segments still need to meet the target device's alignment requirements. [Native library packaging](docs/design/internals.md#native-打包与任务别名)
 
-**Protection for standalone SO files and Android project `jniLibs` directories is in development** and is unavailable in the current release (v1.12.0).
+**Protection for standalone SO files and Android project `jniLibs` directories is in development** and is unavailable in the current release (v1.12.1).
 
 ### iOS Quick Start
 

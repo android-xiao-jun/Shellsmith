@@ -5,7 +5,7 @@ edition = "2021"
 authors = ["MocikaDev"]
 license = "MIT OR Apache-2.0"
 description = "Shellsmith 的 Model Context Protocol 能力服务"
-repository = "https://github.com/kairowan/Shellsmith"
+repository = "https://github.com/android-xiao-jun/Shellsmith"
 
 [[bin]]
 name = "shellsmith-mcp"

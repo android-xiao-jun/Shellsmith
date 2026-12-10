@@ -26,7 +26,7 @@ class UpdateManifestTests(unittest.TestCase):
                 (signatures / (name + ".sig")).write_text(signature, encoding="utf-8")
                 for filename in [name, name + ".sig"]:
                     assets.append({"name": filename, "size": 123, "state": "uploaded",
-                                   "url": f"https://github.com/kairowan/Shellsmith/releases/download/v{version}/{filename}"})
+                                   "url": f"https://github.com/android-xiao-jun/Shellsmith/releases/download/v{version}/{filename}"})
             manifest = generate_manifest(version, assets, signatures, "更新说明")
             self.assertEqual(len(manifest["platforms"]), 4)
             self.assertEqual(manifest["platforms"]["darwin-aarch64"], manifest["platforms"]["darwin-x86_64"])

@@ -1,4 +1,4 @@
-const GITHUB_REPOSITORY = "kairowan/Shellsmith";
+const GITHUB_REPOSITORY = "android-xiao-jun/Shellsmith";
 
 export function isDownloadAsset(name) {
   return !/(checksum|checksums|sha256)/i.test(name || "");
