@@ -373,3 +373,16 @@ Rust 单元测试可以覆盖暂存提交和恢复逻辑；Windows 文件占用�
 | Windows | `Shellsmith_X.Y.Z_windows_x64_setup.exe`、`windows-checksums-sha256.txt` |
 
 > 发布仓库：`kairowan/Shellsmith`（源码与 Release 包同仓库维护）
+
+## 发布后应用回归
+
+正式版与预发布版均由 `Release` 完成后触发 `CLI and MCP Release Bundles`，打包任务结束后调用 `Shellsmith Lab`。回归失败标红，保留已发布版本。请在对应 Release 附件查找 `Shellsmith-lab-v版本号-运行编号-尝试次数.html` 和 JSON。按运行编号及尝试次数区分复测，旧报告保留。
+
+- 工作流核对发布提交、标签、Linux CLI 压缩包的 GitHub 摘要、随包校验文件和 CLI 版本。加固使用该包自带的运行时和工具，配置为 `compat`。
+- `lab/samples.json` 固定来自已验签 F-Droid 主仓索引的 1,000 个包名、versionCode、文件名、大小、SHA-256 和签名指纹。更新清单时需重新验签并核对前五项固定样本。下载或验签失败计入失败，禁止用其他应用替补。
+- GitHub 托管 Linux 运行器分 40 组在 API 35 上验证全量应用，另在 API 28 复测前五款，最多并发 8 组。每组生成临时证书，原包、仅重签和加固包分别使用干净的只读 x86_64 模拟器。只上传筛选后的结果。APK、测试证书、模拟器和原始日志随运行器回收。
+- 通用检查覆盖安装、首启、界面、回前台和二次冷启。OpenCalc 和 Fossify Calculator 另验算 2+3，Fossify Notes 验证搜索输入，Markor 验证引导翻页。未覆盖登录、网络、支付或真机。架构限制、原包或重签组异常均可能导致失败，不能直接归因于加固。
+- 报告按包名计数。全部计划系统和对照组通过、无缺项且执行正常才显示全部通过。分片丢失计为未完成。对照组列显示通过或失败所在步骤。汇总先生成报告，再判定状态。
+- 修改工作流或 lab 代码的 PR 自动使用最新正式版与首个样本试跑双系统。手动运行 `Shellsmith Lab` 并指定已发布标签可全量复测，结果仅附在 Actions 运行中。需要向 Release 重新追加完整报告时，在对应 CLI 发布运行中选择重新运行全部作业，避免跨次混用分片。
+
+本地运行 `python3 -m unittest discover -s lab -v` 可检查清单、分片及报告判定，无需 Android SDK。

@@ -11,6 +11,10 @@ This is a **pre-release** for validating build artifacts and core workflows. It 
 - Linux：选择 `.AppImage` 或 `.deb` 安装包 / Choose the `.AppImage` or `.deb` package
 - Android：`Shellsmith_{{version}}_android-runtime.zip`，包含桌面加固 APK/AAB 所需的 Stub、API 19 兼容资源与 PVM2 Packer；它不是可直接安装在手机上的 GUI / Android runtime resources for desktop APK/AAB protection; not an installable Android GUI
 
+## Android 应用回归
+
+发布后自动测试 1,000 款固定的 F-Droid 应用。请在本页附件中查找 `Shellsmith-lab-{{tag}}-*.html` 或同名 JSON，查看每款应用的版本和结果。报告尚未生成时，可查看 [回归进度](https://github.com/kairowan/Shellsmith/actions/workflows/cli-release.yml)。发布成功不代表应用已全部通过。
+
 ## 使用须知 / Notes
 
 - 需要完整 JDK 8 或更高版本（含 `java` 与 `keytool`） / A full JDK 8 or later with `java` and `keytool` is required

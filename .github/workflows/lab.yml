@@ -1,0 +1,217 @@
+name: Shellsmith Lab
+
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已发布的版本标签，例如 v1.12.1
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - lab/**
+      - .github/workflows/lab.yml
+      - .github/workflows/cli-release.yml
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      commit: ${{ steps.plan.outputs.commit }}
+      count: ${{ steps.plan.outputs.count }}
+      shards: ${{ steps.plan.outputs.shards }}
+      digest: ${{ steps.asset.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: lab
+      - run: python3 -m unittest discover -s lab -v
+      - name: 锁定发布版本与样本
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ github.event.workflow_run.head_sha }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          export COUNT=1000
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            COUNT=1
+            TAG=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            version=$(gh api "repos/$GITHUB_REPOSITORY/contents/apps/shield-gui/package.json?ref=$SOURCE" \
+              -H 'Accept: application/vnd.github.raw+json' | jq -er .version)
+            TAG="v$version"
+          fi
+          shards=$(python3 lab/regression.py plan)
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" -q .sha)
+          [[ -z "$SOURCE" || "$commit" == "$SOURCE" ]]
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
+      - name: 检查已公开的 Linux CLI 包
+        id: asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          archive="Shellsmith-cli-${TAG#v}-linux-x86_64.tar.gz"
+          digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" |
+            jq -er --arg name "$archive" 'select(.draft == false) | .assets[] | select(.name == $name) | .digest')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=${digest#sha256:}" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: ${{ needs.plan.outputs.tag }} · API-分片 ${{ matrix.shard }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      COMMIT: ${{ needs.plan.outputs.commit }}
+      COUNT: ${{ needs.plan.outputs.count }}
+      ARCHIVE_SHA: ${{ needs.plan.outputs.digest }}
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: lab
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+      - name: 校验并解压发布包
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          bundle="Shellsmith-cli-${TAG#v}-linux-x86_64"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$bundle.tar.gz" -p "$bundle.tar.gz.sha256"
+          echo "$ARCHIVE_SHA  $bundle.tar.gz" | sha256sum --check -
+          test "$(cat "$bundle.tar.gz.sha256")" = "$ARCHIVE_SHA  $bundle.tar.gz"
+          tar -xzf "$bundle.tar.gz"
+          echo "LAB_BUNDLE=$RUNNER_TEMP/$bundle" >> "$GITHUB_ENV"
+      - name: 安装隔离模拟器镜像
+        run: |
+          set -euo pipefail
+          api=${SHARD%%-*}
+          image="system-images;android-$api;google_apis;x86_64"
+          # 每次重新创建设备节点时，都只授予当前运行用户访问权。
+          printf 'KERNEL=="kvm", OWNER="%s", MODE="0600", OPTIONS+="static_node=kvm"\n' "$(id -un)" |
+            sudo tee /etc/udev/rules.d/99-shellsmith-lab-kvm.rules > /dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          test -r /dev/kvm && test -w /dev/kvm
+          sdkmanager "build-tools;35.0.0" "platform-tools" emulator "$image" > /dev/null
+          echo "LAB_DATA=$(mktemp -d)" >> "$GITHUB_ENV"
+      - name: 原包、重签、加固三组对照
+        timeout-minutes: 135
+        env:
+          PART: ${{ runner.temp }}/${{ matrix.shard }}.json
+        run: python3 lab/regression.py run "$SHARD"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: lab-part-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/${{ matrix.shard }}.json
+          if-no-files-found: error
+          retention-days: 3
+
+  report:
+    needs: [plan, test]
+    if: always() && needs.plan.outputs.tag != ''
+    name: 逐应用报告 · ${{ needs.plan.outputs.tag }}
+    runs-on: ubuntu-24.04
+    outputs:
+      passed: ${{ steps.report.outputs.passed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: lab
+      - uses: actions/download-artifact@v8
+        id: parts
+        continue-on-error: true
+        with:
+          pattern: lab-part-${{ github.run_attempt }}-*
+          path: parts
+          merge-multiple: true
+      - name: 校验预期清单，统计通过、失败和未完成
+        id: report
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          COUNT: ${{ needs.plan.outputs.count }}
+          ARCHIVE_SHA: ${{ needs.plan.outputs.digest }}
+          HEALTHY: ${{ needs.plan.result == 'success' && needs.test.result == 'success' && steps.parts.outcome == 'success' }}
+        run: python3 lab/regression.py report
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lab-report-${{ github.run_attempt }}
+          path: public-report/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: [plan, report]
+    if: >-
+      always() && github.event_name == 'workflow_run' && github.ref == 'refs/heads/main' &&
+      needs.report.result == 'success'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: lab-report-${{ github.run_attempt }}
+          path: report
+      - name: 仅向对应版本追加报告，保留先前结果
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" -q .sha)" = "$COMMIT"
+          prefix="Shellsmith-lab-$TAG"
+          for ext in html json; do
+            mv "report/$prefix.$ext" "$prefix-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.$ext"
+          done
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "$prefix-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT."{html,json}
+
+  verdict:
+    name: 应用回归 · ${{ needs.plan.outputs.tag }}
+    needs: [plan, test, report, publish]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 核对全部应用及报告发布状态
+        env:
+          PASSED: ${{ needs.report.outputs.passed }}
+          REPORT: ${{ needs.report.result }}
+          PUBLISHED: ${{ needs.publish.result }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            test "$PUBLISHED" = success
+          fi
+          test "$REPORT" = success
+          test "$PASSED" = true

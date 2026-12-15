@@ -198,3 +198,11 @@ jobs:
             "dist/$RELEASE_CHECKSUM" \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
+
+  lab:
+    name: 发布后应用回归
+    needs: bundle
+    if: >-
+      always() && github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success'
+    uses: ./.github/workflows/lab.yml

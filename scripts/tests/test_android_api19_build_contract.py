@@ -1,6 +1,10 @@
 import pathlib
 import re
 import unittest
+import subprocess
+import sys
+import tempfile
+import zipfile
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -50,6 +54,30 @@ class AndroidApi19BuildContractTests(unittest.TestCase):
         self.assertNotIn("run_android_stub", ci)
         self.assertNotIn("run_linux_gui", ci)
         self.assertNotIn("run_windows_api19", ci)
+
+    def test_windows_zip_validation(self) -> None:
+        script = (ROOT / "scripts/build-android-api19-resources.sh").read_text(encoding="utf-8")
+        validation = script[script.rindex('if [[ "${OS:-}" == "Windows_NT" ]]'):]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "api19 test.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                for name in ("stub-classes.dex", "lib/armeabi-v7a/libmocikashield.so", "metadata.json"):
+                    archive.writestr(name, b"test-payload")
+
+            def verify():
+                return subprocess.run(
+                    ["bash", "-euc", 'OS=Windows_NT; PYTHON=$1; WINDOWS_RESOURCES=$2; LEGACY_RESOURCES=$2\n' + validation,
+                     "verify", sys.executable, str(path)], capture_output=True,
+                ).returncode
+
+            self.assertEqual(verify(), 0)
+            valid = path.read_bytes()
+            path.write_bytes(valid.replace(b"test-payload", b"bad!-payload", 1))
+            self.assertNotEqual(verify(), 0)
+            path.write_bytes(valid)
+            with zipfile.ZipFile(path, "a") as archive:
+                archive.writestr("lib/x86/extra.so", b"extra")
+            self.assertNotEqual(verify(), 0)
 
     def test_build_script_only_validates_dependencies(self) -> None:
         content = (ROOT / "scripts/build-android-api19-resources.sh").read_text(

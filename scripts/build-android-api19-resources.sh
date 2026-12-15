@@ -85,7 +85,14 @@ STUB_METHOD_GET_SIG="${OBFUSCATED_SIGNATURE:-getSignatureSha256}" \
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mocika-api19-resources.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-unzip -q "$STANDARD_RESOURCES" -d "$WORK_DIR"
+if [[ "${OS:-}" == "Windows_NT" ]]; then
+    # Git Bash 不一定包含 unzip，复用标准 Stub 构建已有的 Python 3。
+    PYTHON=python
+    command -v python >/dev/null 2>&1 || PYTHON=python3
+    "$PYTHON" -m zipfile -e "$(cygpath -w "$STANDARD_RESOURCES")" "$(cygpath -w "$WORK_DIR")"
+else
+    unzip -q "$STANDARD_RESOURCES" -d "$WORK_DIR"
+fi
 find "$WORK_DIR" -type f -name '.DS_Store' -delete
 rm -rf "$WORK_DIR/__MACOSX"
 # API 19 的验证产物只有 armeabi-v7a；不要把由现代 API 构建的其它 ABI
@@ -144,18 +151,32 @@ else
     )
 fi
 
-if ! unzip -tq "$LEGACY_RESOURCES" >/dev/null; then
-    echo "错误：Android 4.4 兼容资源包 ZIP 完整性校验失败"
-    exit 1
+if [[ "${OS:-}" == "Windows_NT" ]]; then
+    # testzip 返回首个损坏的条目名，必须显式转换为失败退出码。
+    entries="$("$PYTHON" - "$WINDOWS_RESOURCES" <<'PYZIP'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    if archive.testzip() is not None:
+        sys.exit("Android 4.4 兼容资源包 ZIP 完整性校验失败")
+    sys.stdout.buffer.write("\n".join(archive.namelist()).encode("utf-8"))
+PYZIP
+)"
+else
+    if ! unzip -tq "$LEGACY_RESOURCES" >/dev/null; then
+        echo "错误：Android 4.4 兼容资源包 ZIP 完整性校验失败"
+        exit 1
+    fi
+    entries="$(unzip -Z1 "$LEGACY_RESOURCES")"
 fi
 for required_entry in stub-classes.dex lib/armeabi-v7a/libmocikashield.so metadata.json; do
-    if ! unzip -Z1 "$LEGACY_RESOURCES" \
-        | awk -v required="$required_entry" '$0 == required { found = 1 } END { exit !found }'; then
+    if ! grep -Fxq "$required_entry" <<< "$entries"; then
         echo "错误：Android 4.4 兼容资源包缺少 $required_entry"
         exit 1
     fi
 done
-if unzip -Z1 "$LEGACY_RESOURCES" | grep -Eq '^lib/(arm64-v8a|x86|x86_64)/'; then
+if grep -Eq '^lib/(arm64-v8a|x86|x86_64)/' <<< "$entries"; then
     echo "错误：API19 资源包意外包含非 armeabi-v7a Native 库"
     exit 1
 fi
