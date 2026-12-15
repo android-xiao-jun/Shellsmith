@@ -2,6 +2,7 @@ import { readFile, writeFile, mkdir, cp, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
+import { buildLab } from './lab-data.mjs';
 import { createHash } from 'node:crypto';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -112,9 +113,10 @@ export async function build() {
   };
   const layout = await readFile(path.join(root, 'website/layout.html'), 'utf8');
   const home = await readFile(path.join(root, 'website/index.html'), 'utf8');
-  const assets = await Promise.all(['site.css', 'site.js'].map((file) => readFile(path.join(root, 'website', file))));
+  const files = ['site.css', 'site.js', 'lab.css', 'lab.js'];
+  const assets = await Promise.all(files.map((file) => readFile(path.join(root, 'website', file))));
   const replacements = {
-    BASE: base, VERSION: escape(version), YEAR: new Date().getUTCFullYear(),
+    LAB_ACTIVE: '', BASE: base, VERSION: escape(version), YEAR: new Date().getUTCFullYear(),
     ASSET_VERSION: createHash('sha256').update(Buffer.concat(assets)).digest('hex').slice(0, 12),
     DOWNLOAD_MAC: download('_macos_universal.dmg'), DOWNLOAD_WINDOWS: download('_windows_x64_setup.exe'),
     DOWNLOAD_LINUX: download('_linux_amd64.AppImage'), DOWNLOAD_DEB: download('_linux_amd64.deb'),
@@ -126,7 +128,7 @@ export async function build() {
   const page = (content, values) => fill(layout, { ...replacements, ...values, CONTENT: content });
   await rm(output, { recursive: true, force: true });
   await mkdir(path.join(output, 'assets'), { recursive: true });
-  for (const file of ['site.css', 'site.js']) await cp(path.join(root, 'website', file), path.join(output, 'assets', file));
+  for (const file of files) await cp(path.join(root, 'website', file), path.join(output, 'assets', file));
   for (const file of ['product-light.png', 'product-dark.png']) await cp(path.join(root, 'website/assets', file), path.join(output, 'assets', file));
   await cp(path.join(root, 'apps/shield-gui/src-tauri/icons/png/128x128.png'), path.join(output, 'assets/icon.png'));
   await cp(path.join(root, 'apps/shield-gui/src-tauri/icons/png/512x512.png'), path.join(output, 'assets/brand.png'));
@@ -143,7 +145,14 @@ export async function build() {
     DESCRIPTION: '在本机完成 Android APK/AAB 的 DEX 与 Native SO 加固、iOS 工程保护、签名和产物验证。支持桌面 GUI、CLI、MCP 及自建 BYOS 密钥服务。',
     CANONICAL: base, BODY_CLASS: 'home-page', DOC_ACTIVE: '',
   }));
-  const search = [];
+  const lab = await readFile(path.join(root, 'website/lab.html'), 'utf8');
+  await writePage(base + 'lab/', page(fill(lab, replacements), {
+    TITLE: 'Android 兼容性测试 · Shellsmith Lab',
+    DESCRIPTION: '按版本查看 F-Droid 应用的加固、安装、启动和离线场景测试结果，比较原包、仅重签和加固包。',
+    CANONICAL: base + 'lab/', BODY_CLASS: 'lab-page', DOC_ACTIVE: '', LAB_ACTIVE: 'aria-current="page"',
+  }));
+  await buildLab(path.join(output, 'lab'), version);
+  const search = [{ title: '兼容性测试', heading: 'Shellsmith Lab', text: 'Android 应用回归报告 F-Droid 通过率 失败 加固', url: base + 'lab/#main' }];
   for (const [source, label] of documents) {
     const markdown = await readFile(path.join(root, source), 'utf8');
     const { html, headings, sections, title } = renderDocument(markdown, source);

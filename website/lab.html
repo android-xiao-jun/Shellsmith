@@ -1,0 +1,45 @@
+<main class="wrap lab" id="main">
+  <link rel="stylesheet" href="{{BASE}}assets/lab.css?v={{ASSET_VERSION}}">
+  <script type="module" src="{{BASE}}assets/lab.js?v={{ASSET_VERSION}}"></script>
+  <div class="lab-heading">
+    <div><h1>Android 兼容性测试</h1><p>在隔离模拟器中对比原包、仅重签和加固包的运行表现。</p></div>
+    <label class="picker">测试版本 <select id="version" aria-label="测试版本" disabled><option>读取报告中</option></select></label>
+  </div>
+  <noscript>请开启 JavaScript，或前往 <a href="https://github.com/kairowan/Shellsmith/releases">GitHub Releases</a> 查看报告。</noscript>
+  <p id="notice" role="status"></p>
+  <div id="dashboard" hidden>
+    <section class="overview" aria-label="回归结果">
+      <div class="summary">
+        <div class="verdict"><svg viewBox="0 0 40 44" aria-hidden="true"><path d="M20 2Q12 7 3 8v11q0 14 17 23 17-9 17-23V8Q28 7 20 2Z"/><path id="symbol" d="m12 21 6 6 11-12"/></svg><h2 id="verdict"></h2></div>
+        <p id="coverage"></p>
+        <div class="metrics" id="metrics"></div>
+      </div>
+      <div class="matrix">
+        <div class="matrix-head"><h2>系统对照</h2><span>通过 / 计划</span></div>
+        <table><thead><tr><th scope="col">模拟器</th><th scope="col">原包</th><th scope="col">仅重签</th><th scope="col">加固包</th></tr></thead><tbody id="systems"></tbody></table>
+      </div>
+    </section>
+    <div class="provenance"><span id="metadata"></span><div><a id="run" href="https://github.com/kairowan/Shellsmith/actions">查看运行记录 ↗</a><a id="json" download>下载 JSON ↓</a></div></div>
+    <details class="method breakdown">
+      <summary>加固包分项统计</summary>
+      <div id="breakdown"></div>
+      <p>按应用和系统组合计次。每项显示已通过次数与计划次数，缺测不计入通过。专项场景只统计配置了脚本的应用。</p>
+    </details>
+    <section id="history" hidden><h2>全量通过率趋势</h2><div id="bars"></div></section>
+    <section class="detail" aria-label="应用明细">
+      <div class="switches"><button id="results" aria-pressed="true">测试结果 <span></span></button><button id="catalog" aria-pressed="false">样本清单 <span></span></button></div>
+      <div class="filters">
+        <label class="query"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="query" type="search" aria-label="搜索应用或包名" placeholder="搜索应用或包名" autocomplete="off"></label>
+        <select id="status" aria-label="按结果筛选"><option value="">全部结果</option><option>通过</option><option>失败</option><option>未完成</option><option>新增失败</option><option>已修复</option></select>
+        <span role="status" id="matches"></span>
+      </div>
+      <p id="scope"></p>
+      <div id="rows"></div>
+      <div id="paging" hidden><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div>
+    </section>
+    <details class="method"><summary>如何判定应用通过？</summary>
+      <p>每款应用按包名计一次。构建、安装、首次启动、界面检查、回到前台和二次冷启均需通过。有专用脚本的应用还会验证计算、搜索输入或引导翻页。任一计划系统或对照组缺测会标为未完成。原包或仅重签失败时，无法直接归因于加固。</p>
+      <p>全量回归在 Android 15 上测试 1,000 款应用，前 5 款同时在 Android 9 复测。使用 x86_64 模拟器，不覆盖真机、登录和支付。<a href="{{BASE}}docs/process/release/#发布后应用回归">查看测试规则</a></p>
+    </details>
+  </div>
+</main>

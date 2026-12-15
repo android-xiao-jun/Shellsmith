@@ -61,3 +61,26 @@ for (const entry of search) {
   assert.ok(ids.get(target)?.has(decodeURIComponent(url.hash.slice(1))), '搜索结果必须定位到现有段落：' + entry.url);
 }
 console.log('网站检查通过：Markdown 渲染、危险 HTML、重复标题、全部文档导航、' + pages.length + ' 个页面、' + links + ' 个站内链接与 ' + search.length + ' 个搜索段落。');
+
+const { latestAsset, validate, stages } = await import('./lab-data.mjs');
+const labDir = path.join(output, 'lab');
+const labIndex = JSON.parse(await readFile(path.join(labDir, 'index.json'), 'utf8'));
+assert.equal(labIndex.samples.length, 1000);
+const trial = labIndex.runs.at(-1);
+assert.ok(trial.trial);
+const report = JSON.parse(await readFile(path.join(labDir, trial.file), 'utf8'));
+assert.throws(() => validate(report, trial.tag), '试跑不能冒充全量');
+assert.throws(() => validate(report, 'v1.0.0', 1));
+assert.throws(() => validate({ ...report, all_passed: false }, trial.tag, 1));
+assert.equal(stages(report.results)[3].passed, 2);
+const failed = structuredClone(report.results);
+failed[0].checks[35].protected = '首启';
+assert.deepEqual(stages(failed).map(x => x.passed), [2, 2, 1, 1]);
+failed[0].checks[28].protected = '未完成';
+assert.deepEqual(stages(failed).map(x => x.passed), [2, 1, 0, 0]);
+const assets = ['1-1.json', '1-2.json', '2-1.html', 'untested.json'].map((name, id) =>
+  ({ id, name: 'Shellsmith-lab-v1.0.0-' + name, created_at: '2026-01-01' }));
+assert.equal(latestAsset({ tag_name: 'v1.0.0', assets }).id, 1);
+assert.equal(latestAsset({ tag_name: 'v1.0.1', assets }), undefined);
+assert.equal(latestAsset({ tag_name: 'v1.0.0', assets, draft: true }), undefined);
+console.log('兼容性看板检查通过，已验证清单、版本、试跑隔离、分项统计和复测报告选择。');
