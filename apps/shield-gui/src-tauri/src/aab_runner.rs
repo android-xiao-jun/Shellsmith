@@ -5,7 +5,7 @@ use crate::app_paths::{
 use crate::cert_store::CertificateRecord;
 use crate::failure_diagnostic::ExecutionFailure;
 use crate::protect_runner::{
-    AiResistanceRequest, CancelHandle, EnvironmentPolicyRequest, ProtectionProfileRequest,
+    AiResistanceRequest, EnvironmentPolicyRequest, ProtectionProfileRequest,
 };
 use crate::task_manager::TaskManager;
 use shield_cli::{
@@ -13,7 +13,6 @@ use shield_cli::{
     ProtectionProfileArg, XopProfileArg,
 };
 use std::path::PathBuf;
-use std::sync::{atomic::Ordering, Arc};
 use tauri::Manager;
 
 #[derive(serde::Deserialize)]
@@ -69,10 +68,9 @@ pub(crate) async fn execute_protect_aab(
     request: AabProtectRequest,
     certificate: CertificateRecord,
     resource_byos: Option<crate::byos::SavedProfile>,
-    cancel_handle: tauri::State<'_, CancelHandle>,
     task_manager: TaskManager,
 ) -> Result<(), ExecutionFailure> {
-    cancel_handle.0.store(false, Ordering::SeqCst);
+    let cancel = task_manager.protection_cancel(&request.task_id)?;
     let app = window.app_handle().clone();
     let bundletool = find_bundletool_path(&app)
         .ok_or_else(|| ExecutionFailure::from("当前安装包缺少 bundletool".to_string()))?;
@@ -101,7 +99,6 @@ pub(crate) async fn execute_protect_aab(
                 ExecutionFailure::from("当前安装包缺少内置 Xop PVM2 Packer".to_string())
             })?)
         };
-    let cancel = Arc::clone(&cancel_handle.0);
     let task_id = request.task_id.clone();
     let task_window = window.clone();
     let progress_manager = task_manager.clone();
@@ -190,12 +187,18 @@ pub(crate) async fn execute_protect_aab(
         shield_cli::run_protect_aab_with_control(
             args,
             move |step, message| {
+                if step == "BuildApks" {
+                    let _ = callback_manager.protected(&callback_task, true);
+                }
                 let _ = callback_manager.progress(&callback_window, &callback_task, step, message);
             },
-            Arc::clone(&cancel),
+            cancel,
         )
         .map_err(|error| {
-            if cancel.load(Ordering::Relaxed) {
+            if matches!(
+                error.downcast_ref::<shield_core::ShieldError>(),
+                Some(shield_core::ShieldError::Cancelled)
+            ) {
                 ExecutionFailure::cancelled()
             } else {
                 ExecutionFailure::from_source(format!("{error:#}"), error.as_ref())

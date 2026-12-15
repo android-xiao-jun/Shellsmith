@@ -40,8 +40,8 @@ pub use preflight::{
     PreflightSeverity, RuntimeProfile,
 };
 pub use protect_api::{
-    protect_apk, EnvironmentPolicy, ProgressEvent, ProgressStep, ProtectOptions,
-    XOP_PVM2_MIN_JAVA_MAJOR_VERSION,
+    protect_apk, protect_apk_for_output, EnvironmentPolicy, ProgressEvent, ProgressStep,
+    ProtectOptions, XOP_PVM2_MIN_JAVA_MAJOR_VERSION,
 };
 pub use protection_policy::{AiResistance, CapabilityPlan, ProtectionPolicy, ProtectionProfile};
 pub use signing::{
@@ -52,6 +52,7 @@ pub use zipalign::{align_apk, verify_apk_alignment, AlignmentIssue};
 #[cfg(test)]
 mod byos_tests;
 mod offline_key;
+pub use offline_key::PendingKey;
 mod remote_key;
 
 pub use remote_key::validate_options as validate_byos_options;

@@ -117,7 +117,7 @@ public class StubApp extends Application {
                 } finally {
                     nativePreparation.cancel(true);
                 }
-                if (android.os.Build.VERSION.SDK_INT == 28) {
+                if (android.os.Build.VERSION.SDK_INT >= 28) {
                     componentFactoryActive = MemoryRuntimeBridge.initializeLegacyIfInstalled(
                             base, loader, getOriginalComponentFactory(base));
                 }

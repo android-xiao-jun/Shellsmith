@@ -25,6 +25,7 @@ pub(crate) struct ApkPreflightCheck {
 
 #[derive(Debug, Serialize, Default)]
 pub(crate) struct ApkPreflightFacts {
+    pub application_id: Option<String>,
     pub apk_size: u64,
     pub dex_count: u32,
     pub dex_total_size: u64,
@@ -173,6 +174,7 @@ fn map_report(report: PreflightReport, manifest: Result<ManifestFacts, String>) 
         verdict,
         checks,
         facts: ApkPreflightFacts {
+            application_id: manifest_facts.application_id,
             apk_size: report.facts.apk_size,
             dex_count: report.facts.dex_count,
             dex_total_size: report.facts.dex_total_size,

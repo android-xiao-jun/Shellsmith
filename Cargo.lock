@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "mocika-shield"
-version = "1.12.1"
+version = "1.12.2"
 dependencies = [
  "dunce",
  "reqwest 0.12.28",
@@ -2204,7 +2204,7 @@ dependencies = [
 
 [[package]]
 name = "mocikashield"
-version = "1.12.1"
+version = "1.12.2"
 dependencies = [
  "cc",
  "chacha20 0.9.1",
@@ -3635,11 +3635,12 @@ dependencies = [
 
 [[package]]
 name = "shellsmith-mcp"
-version = "1.12.1"
+version = "1.12.2"
 dependencies = [
  "anyhow",
  "clap",
  "libc",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",
@@ -3648,7 +3649,7 @@ dependencies = [
 
 [[package]]
 name = "shield-cli"
-version = "1.12.1"
+version = "1.12.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3666,7 +3667,7 @@ dependencies = [
 
 [[package]]
 name = "shield-core"
-version = "1.12.1"
+version = "1.12.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3680,6 +3681,7 @@ dependencies = [
  "ring",
  "rusqlite",
  "rustls-native-certs",
+ "same-file",
  "serde",
  "serde_json",
  "sha1",

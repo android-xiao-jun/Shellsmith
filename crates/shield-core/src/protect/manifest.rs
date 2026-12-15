@@ -46,6 +46,7 @@ pub(crate) fn modify_manifest(
     apk_dir: &Path,
     stub_app: &str,
     stub_component_factory: Option<&str>,
+    memory_dex: bool,
     environment_policy: EnvironmentPolicy,
 ) -> Result<()> {
     let manifest_path = apk_dir.join("AndroidManifest.xml");
@@ -71,7 +72,23 @@ pub(crate) fn modify_manifest(
 
     let orig_app = extract_xml_attr(app_tag, "android:name")
         .unwrap_or_else(|| "android.app.Application".to_string());
-    let orig_component_factory = extract_xml_attr(app_tag, "android:appComponentFactory");
+    let mut orig_component_factory = extract_xml_attr(app_tag, "android:appComponentFactory")
+        .filter(|name| !name.is_empty() && name != "@null");
+    if let Some(name) = &mut orig_component_factory {
+        let factory = stub_component_factory.context(
+            "原应用声明了 appComponentFactory，当前运行时不能委托原工厂，请更新配套的运行时资源包",
+        )?;
+        // 类名转入 meta-data 后 Android 不再自动补全包名前缀。
+        if name.starts_with('.') || !name.contains('.') {
+            let package = read_package_name(apk_dir)?;
+            let separator = if name.starts_with('.') { "" } else { "." };
+            *name = format!("{package}{separator}{name}");
+        }
+        anyhow::ensure!(name != factory, "原组件工厂与运行时工厂重名，无法委托");
+    }
+    // 内存模式始终需要框架入口，标准模式只替换原本声明了工厂的应用。
+    let stub_component_factory =
+        stub_component_factory.filter(|_| memory_dex || orig_component_factory.is_some());
     log::info!("检测到原始 Application: {}", orig_app);
 
     let new_app_tag = set_xml_attr(app_tag, "android:name", stub_app);
@@ -697,6 +714,7 @@ mod tests {
             dir.path(),
             "dev.mocika.StubApp",
             None,
+            false,
             EnvironmentPolicy::Compatible,
         )
         .unwrap();
@@ -719,6 +737,7 @@ mod tests {
             dir.path(),
             "dev.mocika.StubApp",
             None,
+            false,
             EnvironmentPolicy::Strict,
         )
         .unwrap();
@@ -728,6 +747,58 @@ mod tests {
         assert!(result.contains("com.example.App"));
         assert!(result.contains("dev.mocika.shield.ENV_POLICY"));
         assert!(result.contains("strict"));
+    }
+
+    #[test]
+    fn 标准模式按需委托并补全原组件工厂类名() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("AndroidManifest.xml");
+        for (name, expected) in [
+            (".Factory", "com.example.Factory"),
+            ("Factory", "com.example.Factory"),
+            (
+                "androidx.core.app.CoreComponentFactory",
+                "androidx.core.app.CoreComponentFactory",
+            ),
+        ] {
+            let input = format!(
+                r#"<manifest package="com.example"><application android:appComponentFactory="{name}" /></manifest>"#
+            );
+            fs::write(&path, &input).unwrap();
+            assert!(modify_manifest(
+                dir.path(),
+                "msk.App",
+                None,
+                false,
+                EnvironmentPolicy::Compatible
+            )
+            .is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), input);
+            modify_manifest(
+                dir.path(),
+                "msk.App",
+                Some("msk.Standard"),
+                false,
+                EnvironmentPolicy::Compatible,
+            )
+            .unwrap();
+            let result = fs::read_to_string(&path).unwrap();
+            assert!(result.contains(r#"android:appComponentFactory="msk.Standard""#));
+            assert!(result.contains("dev.mocika.shield.ORIGINAL_COMPONENT_FACTORY"));
+            assert!(result.contains(&format!(r#"android:value="{expected}""#)));
+        }
+        fs::write(&path, "<manifest><application /></manifest>").unwrap();
+        modify_manifest(
+            dir.path(),
+            "msk.App",
+            Some("msk.Standard"),
+            false,
+            EnvironmentPolicy::Compatible,
+        )
+        .unwrap();
+        let result = fs::read_to_string(path).unwrap();
+        assert!(!result.contains("appComponentFactory"));
+        assert!(!result.contains("ORIGINAL_COMPONENT_FACTORY"));
     }
 
     #[test]
@@ -744,6 +815,7 @@ mod tests {
             dir.path(),
             "msk.StubApp",
             Some("msk.StubFactory"),
+            true,
             EnvironmentPolicy::Compatible,
         )
         .unwrap();
@@ -767,6 +839,7 @@ mod tests {
             dir.path(),
             "msk.StubApp",
             Some("msk.StubFactory"),
+            true,
             EnvironmentPolicy::Compatible,
         )
         .unwrap();
@@ -794,6 +867,7 @@ mod tests {
             dir.path(),
             "msk.StubApp",
             Some("msk.StubFactory"),
+            true,
             EnvironmentPolicy::Compatible,
         )
         .unwrap_err();
@@ -813,6 +887,7 @@ mod tests {
                 dir.path(),
                 "dev.mocika.StubApp",
                 Some("dev.mocika.Factory"),
+                true,
                 EnvironmentPolicy::Compatible,
             )
             .unwrap();
@@ -841,6 +916,7 @@ mod tests {
             dir.path(),
             "dev.mocika.StubApp",
             None,
+            false,
             EnvironmentPolicy::Compatible,
         )
         .unwrap();
@@ -858,6 +934,7 @@ mod tests {
             dir.path(),
             "dev.mocika.StubApp",
             None,
+            false,
             EnvironmentPolicy::Compatible,
         )
         .unwrap_err();

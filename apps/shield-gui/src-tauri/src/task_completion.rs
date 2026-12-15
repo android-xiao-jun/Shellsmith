@@ -14,7 +14,7 @@ pub(crate) fn finish_task(
     task_id: &str,
     auto_sign: bool,
     result: Result<(), ExecutionFailure>,
-) -> Result<(), String> {
+) -> Result<TaskStatus, String> {
     let task = manager
         .snapshot(task_id)?
         .ok_or_else(|| "未找到任务状态".to_string())?;
@@ -74,7 +74,10 @@ pub(crate) fn finish_task(
         }
         telemetry::schedule_sync(window.app_handle().clone());
     }
-    result.map_err(|error| error.message)
+    match result {
+        Err(error) if !error.cancelled => Err(error.message),
+        _ => Ok(status),
+    }
 }
 
 pub(crate) fn capture_failure(

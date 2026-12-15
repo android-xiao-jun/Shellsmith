@@ -161,6 +161,35 @@ pub fn protect_apk(
     on_progress: impl Fn(ProgressEvent) + Send + 'static,
     cancel: Arc<AtomicBool>,
 ) -> std::result::Result<(), ShieldError> {
+    protect_apk_for_output(opts, on_progress, cancel, None).map(|_| ())
+}
+
+/// 自动签名时只提交任务私有的未签名包，密钥记录由最终签名步骤一并提交。
+pub fn protect_apk_for_output(
+    opts: &ProtectOptions,
+    on_progress: impl Fn(ProgressEvent) + Send + 'static,
+    cancel: Arc<AtomicBool>,
+    signed_output: Option<&Path>,
+) -> std::result::Result<Option<crate::PendingKey>, ShieldError> {
+    let tools = crate::signing::android_input_files(
+        opts.apktool_path.as_deref(),
+        opts.resources_path.as_deref(),
+        opts.apksigner_path.as_deref(),
+        opts.ui_packer_path.as_deref(),
+        opts.byos_auth,
+    );
+    let mut inputs = vec![opts.input.as_path()];
+    inputs.extend(tools.iter().map(PathBuf::as_path));
+    inputs.extend(opts.protected_resource_manifest.as_deref());
+    inputs.extend(opts.pvm2_required_methods.as_deref());
+    inputs.extend(opts.native_vmp_evidence.as_deref());
+    inputs.extend(opts.xop_pvm2_packer_path.as_deref());
+    let _outputs = crate::signing::reserve_outputs(
+        &inputs,
+        signed_output.unwrap_or(&opts.output),
+        opts.offline_key_output.as_deref(),
+        true,
+    )?;
     if let Some(path) = &opts.offline_key_output {
         if opts.byos_endpoint.is_some()
             || opts.protected_resource_manifest.is_some()
@@ -191,40 +220,43 @@ pub fn protect_apk(
         .map_err(ShieldError::from)?;
     let mut working = opts.clone();
     working.output = staged.path().to_owned();
-    let report = protect_apk_inner(&working, on_progress, cancel).map_err(|mut error| {
-        crate::protection_report::Pvm2Failure::preserve(&mut error, &opts.output);
-        error
-    })?;
+    let (report, mut key) =
+        protect_apk_inner(&working, on_progress, Arc::clone(&cancel)).map_err(|mut error| {
+            crate::protection_report::Pvm2Failure::preserve(&mut error, &opts.output);
+            error
+        })?;
     let has_report = report.is_some();
-    if let Some(report) = report {
-        report
-            .write(&crate::protection_report::report_path(&opts.output))
-            .map_err(ShieldError::from)?;
+    let report = report
+        .as_ref()
+        .map(|r| crate::signing::write_staged_report(r, &parent))
+        .transpose()?;
+    check_cancel(&cancel)?;
+    let publish = if signed_output.is_some() {
+        None
     } else {
-        let obsolete = crate::protection_report::report_path(&opts.output);
-        if obsolete.exists() {
-            fs::remove_file(obsolete)
-                .map_err(anyhow::Error::from)
-                .map_err(ShieldError::from)?;
-        }
-    }
-    staged
-        .persist(&opts.output)
-        .map_err(|e| ShieldError::from(anyhow::Error::from(e.error)))?;
+        key.take()
+    };
+    crate::signing::commit_outputs(staged, report, None, &opts.output, true, publish)?;
     if has_report {
         print_success(&format!(
             "代码保护报告：{}",
             crate::protection_report::report_path(&opts.output).display()
         ));
     }
-    Ok(())
+    Ok(key)
 }
 
 fn protect_apk_inner(
     opts: &ProtectOptions,
     on_progress: impl Fn(ProgressEvent) + Send + 'static,
     cancel: Arc<AtomicBool>,
-) -> std::result::Result<Option<crate::protection_report::MethodReport>, ShieldError> {
+) -> std::result::Result<
+    (
+        Option<crate::protection_report::MethodReport>,
+        Option<crate::PendingKey>,
+    ),
+    ShieldError,
+> {
     let required =
         crate::protection_report::required_methods(opts.pvm2_required_methods.as_deref())
             .map_err(ShieldError::from)?;
@@ -558,6 +590,7 @@ fn protect_apk_inner(
         &apk_dir,
         &runtime_selection.stub_application,
         runtime_selection.stub_component_factory.as_deref(),
+        runtime_selection.memory_dex,
         opts.environment_policy,
     )
     .map_err(ShieldError::from)?;
@@ -1235,17 +1268,21 @@ fn protect_apk_inner(
             .bind(&opts.output, false)
             .map_err(ShieldError::from)?;
     }
-    if let Some(path) = &opts.offline_key_output {
-        crate::offline_key::export(
-            path,
-            &package,
-            &signature,
-            byos_token.as_deref().unwrap(),
-            &ikm,
+    let key = if let Some(path) = &opts.offline_key_output {
+        Some(
+            crate::offline_key::stage(
+                path,
+                &package,
+                &signature,
+                byos_token.as_deref().unwrap(),
+                &ikm,
+            )
+            .map_err(ShieldError::from)?,
         )
-        .map_err(ShieldError::from)?;
-    }
-    Ok(method_report)
+    } else {
+        None
+    };
+    Ok((method_report, key))
 }
 
 fn stage_external_pvm2_dexes(

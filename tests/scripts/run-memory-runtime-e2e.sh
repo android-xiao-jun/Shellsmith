@@ -65,7 +65,6 @@ install_replace() {
 
 verify_full_launch() {
     local scenario="$1"
-    local expect_factory="${2:-1}"
     "${ADB[@]}" shell am force-stop "$PACKAGE_NAME" >/dev/null 2>&1 || true
     "${ADB[@]}" logcat -c
     "${ADB[@]}" shell am start -W -n "$COMPONENT" >/dev/null
@@ -76,11 +75,9 @@ verify_full_launch() {
         for marker in "${BASE_MARKERS[@]}"; do
             grep -q "$marker" <<< "$logs" || missing=1
         done
-        if [[ "$expect_factory" == "1" ]]; then
-            for marker in "${FACTORY_MARKERS[@]}"; do
-                grep -q "$marker" <<< "$logs" || missing=1
-            done
-        fi
+        for marker in "${FACTORY_MARKERS[@]}"; do
+            grep -q "$marker" <<< "$logs" || missing=1
+        done
         if (( missing == 0 )); then
             echo "$scenario 验证通过"
             return 0
@@ -226,7 +223,7 @@ verify_basic_boundary() {
 
 verify_bidirectional_migration() {
     install_clean "$STANDARD_APK"
-    verify_full_launch "标准文件资源首次安装" 0
+    verify_full_launch "标准文件资源首次安装"
     assert_file_mode
 
     install_replace "$MEMORY_APK"
@@ -234,7 +231,7 @@ verify_bidirectional_migration() {
     state_contains "$PACKAGE_NAME" memory_ready
 
     install_replace "$STANDARD_APK"
-    verify_full_launch "内存候选回滚到标准文件资源" 0
+    verify_full_launch "内存候选回滚到标准文件资源"
     assert_file_mode
 
     install_replace "$MEMORY_APK"

@@ -230,9 +230,7 @@ impl Server {
         }
         job.cancel.store(true, Ordering::SeqCst);
         job.message = "取消请求已发送".to_string();
-        if let Some(child) = job.child.as_mut() {
-            kill_tree(child);
-        }
+        // 执行线程先观察退出码，再终止仍在运行的进程，避免覆盖已经完成的结果。
         Some(job.snapshot())
     }
 
@@ -249,9 +247,6 @@ impl Server {
                 if job.status == JobStatus::Running {
                     job.cancel.store(true, Ordering::SeqCst);
                     job.message = "MCP 服务关闭，取消任务".to_string();
-                    if let Some(child) = job.child.as_mut() {
-                        kill_tree(child);
-                    }
                 }
             }
         }
@@ -548,7 +543,16 @@ fn run_job(server: Arc<Server>, job: Arc<Mutex<Job>>, plan: JobPlan, done: Arc<A
         let mut exited_status = None;
         loop {
             match line_rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(line) => record_output_line(&server, &job, &line, &mut last_error),
+                Ok(line) => {
+                    record_output_line(&server, &job, &line, &mut last_error);
+                    if job
+                        .lock()
+                        .map(|j| j.cancel.load(Ordering::SeqCst))
+                        .unwrap_or(true)
+                    {
+                        break;
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let cancelled = job
                         .lock()
@@ -622,49 +626,26 @@ fn run_job(server: Arc<Server>, job: Arc<Mutex<Job>>, plan: JobPlan, done: Arc<A
                 }
             }
         };
-        let cancelled = job
-            .lock()
-            .map(|job| job.cancel.load(Ordering::SeqCst))
-            .unwrap_or(false);
         if !status.success() {
-            if cancelled {
-                finish_job(
-                    &job,
-                    JobStatus::Cancelled,
-                    "任务已取消".to_string(),
-                    None,
-                    None,
-                );
-            } else {
-                let message = last_error
-                    .filter(|message| !message.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        if stderr_text.trim().is_empty() {
-                            format!("Shellsmith CLI 退出码 {}", status.code().unwrap_or(-1))
-                        } else {
-                            stderr_text.trim().to_string()
-                        }
-                    });
-                finish_job(
-                    &job,
-                    JobStatus::Failed,
-                    message.clone(),
-                    None,
-                    Some(message),
-                );
-            }
-            return;
-        }
-        if cancelled {
+            let message = last_error
+                .filter(|message| !message.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if stderr_text.trim().is_empty() {
+                        format!("Shellsmith CLI 退出码 {}", status.code().unwrap_or(-1))
+                    } else {
+                        stderr_text.trim().to_string()
+                    }
+                });
             finish_job(
                 &job,
-                JobStatus::Cancelled,
-                "任务已取消".to_string(),
+                JobStatus::Failed,
+                message.clone(),
                 None,
-                None,
+                Some(message),
             );
             return;
         }
+        // 多步任务在下一步启动前检查取消。最后一步成功后，迟到的取消不改写终态。
     }
 
     finish_job(
@@ -721,15 +702,14 @@ fn wait_for_child(job: &Arc<Mutex<Job>>) -> Result<ChildOutcome> {
             let mut guard = job
                 .lock()
                 .map_err(|_| anyhow::anyhow!("任务状态锁不可用"))?;
-            if guard.cancel.load(Ordering::SeqCst) {
-                return Ok(ChildOutcome::Cancelled);
-            }
+            let cancelled = guard.cancel.load(Ordering::SeqCst);
             match guard.child.as_mut() {
                 Some(child) => match child.try_wait().context("等待 Shellsmith CLI 失败")? {
                     Some(status) => {
                         guard.child.take();
                         Some(status)
                     }
+                    None if cancelled => return Ok(ChildOutcome::Cancelled),
                     None => None,
                 },
                 None => anyhow::bail!("Shellsmith CLI 子进程状态丢失"),

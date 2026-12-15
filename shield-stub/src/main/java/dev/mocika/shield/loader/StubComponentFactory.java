@@ -11,9 +11,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 
-/** 候选内存运行时的公开框架入口，并完整委托原应用组件工厂。 */
+/** 将五类组件的创建委托给原应用工厂。标准运行时使用子类保留系统类加载器。 */
 @TargetApi(28)
-public final class StubComponentFactory extends AppComponentFactory {
+public class StubComponentFactory extends AppComponentFactory {
     private static volatile FactoryState activeState;
 
     @Override
@@ -51,7 +51,8 @@ public final class StubComponentFactory extends AppComponentFactory {
     }
 
     static boolean isInstalled(ApplicationInfo info) {
-        return info != null && StubComponentFactory.class.getName().equals(info.appComponentFactory);
+        return info != null && (StubComponentFactory.class.getName().equals(info.appComponentFactory)
+                || StandardComponentFactory.class.getName().equals(info.appComponentFactory));
     }
 
     static Application instantiateOriginalApplication(ClassLoader loader, String className)
@@ -96,7 +97,8 @@ public final class StubComponentFactory extends AppComponentFactory {
     private static AppComponentFactory createDelegate(ClassLoader loader, String className)
             throws Exception {
         if (className == null || className.trim().isEmpty()) return new AppComponentFactory();
-        if (StubComponentFactory.class.getName().equals(className)) {
+        if (StubComponentFactory.class.getName().equals(className)
+                || StandardComponentFactory.class.getName().equals(className)) {
             throw new IllegalStateException("M05");
         }
         Class<?> type = loader.loadClass(className);

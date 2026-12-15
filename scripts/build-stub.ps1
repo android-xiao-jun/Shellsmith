@@ -190,11 +190,12 @@ $origAssetsBridge = "dev.mocika.shield.loader.MocikaAssets"
 
 $obfBinLoader = Parse-MappingClass $origBinLoader $mappingFile
 $obfStubApp   = Parse-MappingClass $origStubApp   $mappingFile
+$obfStandardFactory = Parse-MappingClass "dev.mocika.shield.loader.StandardComponentFactory" $mappingFile
 $obfStubFactory = Parse-MappingClass $origStubFactory $mappingFile
 $obfXopBridge = Parse-MappingClass $origXopBridge $mappingFile
 $obfAssetsBridge = Parse-MappingClass $origAssetsBridge $mappingFile
 
-if (-not $obfBinLoader -or -not $obfStubApp -or -not $obfStubFactory -or -not $obfXopBridge -or -not $obfAssetsBridge) {
+if (-not $obfBinLoader -or -not $obfStubApp -or -not $obfStubFactory -or -not $obfStandardFactory -or -not $obfXopBridge -or -not $obfAssetsBridge) {
     Err "无法从 mapping.txt 提取混淆类名`n  Ld: '$obfBinLoader'  StubApp: '$obfStubApp'  StubFactory: '$obfStubFactory'`n  请检查 proguard-rules.pro 是否正确配置了 allowobfuscation"
 }
 
@@ -444,6 +445,7 @@ $buildDate = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
   "build_date": "$buildDate",
   "stub_dex": "stub-classes.dex",
   "stub_application": "$obfStubApp",
+  "file_component_factory": "$obfStandardFactory",
   "compression": "Zstd (level 19)",
   "supported_modes": [
     "traditional",

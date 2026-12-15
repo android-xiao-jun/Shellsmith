@@ -6,12 +6,12 @@ import { notifyError } from "@/lib/notify";
 const hub = new SharingHub();
 const sharingApi = { inspect: api.inspectApplicationSharing, release: api.releaseApplicationInspection, save: api.saveApplicationSharing };
 
-export function useApplicationSharing(path: string) {
+export function useApplicationSharing(path: string, revision = 0) {
   const controller = useMemo(() => new SharingController(hub, sharingApi), []);
   const view = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
   useEffect(() => {
     void controller.select(path);
-  }, [controller, path]);
+  }, [controller, path, revision]);
   useEffect(() => {
     const timer = window.setInterval(() => { void controller.refresh(); }, 240_000);
     const unlisten = onTauriEvent<{ package_name: string; enabled: boolean }>("application-sharing-changed", event => hub.receive(event.package_name, event.enabled));

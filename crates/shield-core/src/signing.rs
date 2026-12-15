@@ -78,14 +78,23 @@ pub fn sign_apk_with_progress(
     opts: &SignOptions,
     on_progress: impl FnMut(SigningProgressStep) -> std::result::Result<(), String>,
 ) -> Result<()> {
+    sign_with_pending_key(opts, on_progress, None)
+}
+
+pub fn sign_with_pending_key(
+    opts: &SignOptions,
+    on_progress: impl FnMut(SigningProgressStep) -> std::result::Result<(), String>,
+    key: Option<crate::PendingKey>,
+) -> Result<()> {
     let java = find_java().map_err(|err| Diagnostic::new(FailureCode::ToolNotFound).attach(err))?;
-    sign_apk_with_java(opts, on_progress, &java)
+    sign_apk_with_java(opts, on_progress, &java, key)
 }
 
 fn sign_apk_with_java(
     opts: &SignOptions,
     mut on_progress: impl FnMut(SigningProgressStep) -> std::result::Result<(), String>,
     java: &Path,
+    key: Option<crate::PendingKey>,
 ) -> Result<()> {
     validate_signing_versions(&opts.signing_versions)?;
     on_progress(SigningProgressStep::Prepare).map_err(anyhow::Error::msg)?;
@@ -97,9 +106,26 @@ fn sign_apk_with_java(
     anyhow::ensure!(!final_output.as_os_str().is_empty(), "签名输出路径不能为空");
     let output_parent = usable_parent(&final_output);
     ensure_output_parent(&output_parent)?;
-    reject_output_symlink(&final_output)?;
-
+    // 独立签名仍允许明确的原地签名，但不能覆盖证书或输入旁的报告。
     let source_report = crate::protection_report::report_path(&opts.apk_path);
+    let apksigner = match &opts.apksigner_path {
+        Some(p) if p.exists() => p.clone(),
+        Some(p) => anyhow::bail!("配置的 apksigner.jar 路径不存在: {}", p.display()),
+        None => find_apksigner()
+            .map_err(|err| Diagnostic::new(FailureCode::ToolNotFound).attach(err))?,
+    };
+
+    let mut inputs = vec![opts.keystore_path.as_path(), apksigner.as_path()];
+    if final_output != opts.apk_path {
+        inputs.extend([opts.apk_path.as_path(), source_report.as_path()]);
+    }
+    let _outputs = reserve_outputs(
+        &inputs,
+        &final_output,
+        key.as_ref().map(|key| key.path.as_path()),
+        true,
+    )?;
+
     let mut protection_report = if source_report.exists() {
         let report = crate::protection_report::MethodReport::read(&source_report)?;
         anyhow::ensure!(
@@ -110,24 +136,6 @@ fn sign_apk_with_java(
         Some(report)
     } else {
         None
-    };
-
-    let final_report = crate::protection_report::report_path(&final_output);
-    let final_idsig = idsig_path(&final_output);
-    // 在调用 apksigner 前创建恢复目录：即使输出目录随后被改为只读，
-    // 已创建的恢复目录仍可写入；它位于输出目录而不是 MCP 任务暂存根目录，
-    // 因此回滚失败时不会被父进程清理。
-    let recovery = if final_report.exists() || final_idsig.exists() {
-        Some(create_recovery_dir(&output_parent)?)
-    } else {
-        None
-    };
-
-    let apksigner = match &opts.apksigner_path {
-        Some(p) if p.exists() => p.clone(),
-        Some(p) => anyhow::bail!("配置的 apksigner.jar 路径不存在: {}", p.display()),
-        None => find_apksigner()
-            .map_err(|err| Diagnostic::new(FailureCode::ToolNotFound).attach(err))?,
     };
 
     // 口令经文件传递：写在命令行上的口令对同机其他进程可见（ps、/proc/<pid>/cmdline）。
@@ -222,10 +230,6 @@ fn sign_apk_with_java(
         )));
     }
 
-    staged_output
-        .as_file()
-        .sync_all()
-        .context("同步暂存 APK 失败")?;
     ensure_nonempty_file(&staged_path, "apksigner 未生成有效签名 APK")?;
 
     if opts.signing_versions.v4 {
@@ -245,15 +249,13 @@ fn sign_apk_with_java(
 
     on_progress(SigningProgressStep::Commit).map_err(anyhow::Error::msg)?;
     let staged_idsig = opts.signing_versions.v4.then_some(staged_idsig);
-    commit_signed_outputs(
-        &output_parent,
+    commit_outputs(
         staged_output,
         staged_report,
         staged_idsig.as_deref(),
         &final_output,
-        &final_report,
-        &final_idsig,
-        recovery,
+        true,
+        key,
     )?;
     drop(staging_dir);
 
@@ -316,8 +318,114 @@ fn reject_output_symlink(path: &Path) -> Result<()> {
         Ok(metadata) if metadata.is_dir() => {
             anyhow::bail!("输出路径是目录，不能作为 APK 文件: {}", path.display())
         }
+        Ok(metadata) if !metadata.is_file() => anyhow::bail!("输出必须是普通文件"),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
     }
+}
+
+/// 关联 APK 和 AAB 共用的工具及资源。省略参数时也保护自动发现的文件。
+/// 缺失工具的诊断留给实际调用方，避免要求每种流程都安装所有工具。
+pub fn android_input_files(
+    apktool: Option<&Path>,
+    resources: Option<&Path>,
+    apksigner: Option<&Path>,
+    ui_packer: Option<&Path>,
+    byos: Option<crate::ByosAuth>,
+) -> Vec<PathBuf> {
+    let runtime = resources.map(Path::to_owned).or_else(|| {
+        let standard = crate::utils::find_runtime_resources().ok()?;
+        Some(match byos {
+            Some(auth) => standard.with_file_name(auth.resources()),
+            None => standard,
+        })
+    });
+    [
+        apktool
+            .map(Path::to_owned)
+            .or_else(|| crate::utils::find_apktool().ok()),
+        runtime,
+        apksigner
+            .map(Path::to_owned)
+            .or_else(|| find_apksigner().ok()),
+        ui_packer
+            .map(Path::to_owned)
+            .or_else(|| crate::utils::find_ui_packer().ok()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// 文件句柄持有至任务结束。系统在进程退出时释放锁，包括 MCP 强制取消。
+#[must_use]
+#[derive(Debug)]
+pub struct OutputReservation {
+    _locks: Vec<fs::File>,
+}
+
+/// 既有文件检查硬链接，待创建文件以实际父目录和文件名比较。
+pub fn reserve_outputs(
+    inputs: &[&Path],
+    output: &Path,
+    extra: Option<&Path>,
+    apk: bool,
+) -> Result<OutputReservation> {
+    let report = crate::protection_report::report_path(output);
+    let idsig = idsig_path(output);
+    let mut paths = vec![output, report.as_path()];
+    if apk {
+        paths.push(&idsig);
+    }
+    paths.extend(extra);
+    reserve_distinct_paths(inputs, &paths)
+}
+
+pub fn reserve_distinct_paths(inputs: &[&Path], paths: &[&Path]) -> Result<OutputReservation> {
+    let mut seen = Vec::new();
+    for &path in paths {
+        reject_output_symlink(path)?;
+        let parent = usable_parent(path);
+        let mut normalized = parent
+            .canonicalize()?
+            .join(path.file_name().context("输出缺少文件名")?);
+        if cfg!(windows) || cfg!(target_os = "macos") {
+            normalized = PathBuf::from(normalized.to_string_lossy().to_lowercase());
+        }
+        anyhow::ensure!(!seen.contains(&normalized), "输出与附件路径冲突");
+        seen.push(normalized);
+        if path.try_exists()? {
+            for input in inputs {
+                if input.try_exists()? {
+                    anyhow::ensure!(!same_file::is_same_file(input, path)?, "输出与输入文件冲突");
+                }
+            }
+        }
+    }
+    // 锁文件仅用路径摘要命名，不保存任务数据。保留同一文件，避免解锁时删除并发任务已打开的锁。
+    let base = directories::ProjectDirs::from("dev", "mocika", "mocika-shield")
+        .context("无法定位输出锁缓存目录")?;
+    let root = base.cache_dir().join("output-locks");
+    fs::create_dir_all(&root).context("创建输出锁缓存目录失败")?;
+    let mut locks = Vec::with_capacity(seen.len());
+    for path in seen {
+        let id = crate::protection_report::sha256(path.as_os_str().as_encoded_bytes());
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join(id))
+            .context("无法打开输出锁文件")?;
+        match lock.try_lock() {
+            Ok(()) => locks.push(lock),
+            Err(fs::TryLockError::WouldBlock) => {
+                anyhow::bail!("输出或附件正由其他任务写入，请等待任务完成后重试")
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e).context("无法锁定输出文件"),
+        }
+    }
+    Ok(OutputReservation { _locks: locks })
 }
 
 fn ensure_nonempty_file(path: &Path, message: &str) -> Result<()> {
@@ -350,7 +458,7 @@ fn create_signing_stage(parent: &Path) -> Result<(TempDir, NamedTempFile, PathBu
     Ok((staging_dir, staged_apk, staged_idsig))
 }
 
-fn write_staged_report(
+pub(crate) fn write_staged_report(
     report: &crate::protection_report::MethodReport,
     parent: &Path,
 ) -> Result<NamedTempFile> {
@@ -380,137 +488,189 @@ fn idsig_path(apk: &Path) -> PathBuf {
     PathBuf::from(value)
 }
 
-struct AttachmentBackup {
-    path: PathBuf,
-    backup: PathBuf,
-    existed: bool,
+fn create_recovery_dir(output: &Path) -> Result<TempDir> {
+    // 同一目标的并发提交或上次进程中断都不能覆盖恢复材料。
+    let name = output
+        .file_name()
+        .context("输出缺少文件名")?
+        .to_string_lossy();
+    let id = crate::protection_report::sha256(name.to_lowercase().as_bytes());
+    let parent = usable_parent(output);
+    let prefix = format!("shield-recovery-{id}");
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .prefix(&prefix)
+        .rand_bytes(0)
+        .tempdir_in(&parent)
+        .with_context(|| {
+            format!(
+                "无法创建恢复目录 {}，请检查权限、并发任务或上次中断的提交，核对主包和备份后再重试",
+                parent.join(prefix).display()
+            )
+        })
 }
 
-fn backup_attachment(path: &Path, recovery: &Path, name: &str) -> Result<AttachmentBackup> {
-    let existed = path.exists();
-    let backup = recovery.join(name);
-    if existed {
-        fs::copy(path, &backup).with_context(|| format!("备份旧附件失败: {}", path.display()))?;
+/// 附件先提交，主包最后替换。恢复目录位于实际输出目录，独立于 MCP 的暂存根。
+pub(crate) fn commit_outputs(
+    staged: NamedTempFile,
+    report: Option<NamedTempFile>,
+    idsig: Option<&Path>,
+    output: &Path,
+    apk: bool,
+    key: Option<crate::PendingKey>,
+) -> Result<()> {
+    sync_output(staged.path())?;
+    if let Some(file) = &report {
+        sync_output(file.path())?;
     }
-    Ok(AttachmentBackup {
-        path: path.to_path_buf(),
-        backup,
-        existed,
+    if let Some(path) = idsig {
+        sync_output(path)?;
+    }
+    commit_with_attachments(report, idsig, output, apk, key, || {
+        staged
+            .persist(output)
+            .map_err(|e| e.error)
+            .with_context(|| format!("替换最终产物失败，原文件保持不变: {}", output.display()))?;
+        Ok(())
     })
 }
 
-fn restore_attachment(backup: &AttachmentBackup) -> Result<()> {
-    if backup.existed {
-        fs::copy(&backup.backup, &backup.path)
-            .with_context(|| format!("恢复旧附件失败: {}", backup.path.display()))?;
-    } else if backup.path.exists() {
-        fs::remove_file(&backup.path)
-            .with_context(|| format!("删除本次新建附件失败: {}", backup.path.display()))?;
-    }
-    Ok(())
+// 外部工具可能替换原来的暂存文件，按最终路径同步实际要提交的内容。
+pub fn sync_output(path: &Path) -> Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.sync_all())
+        .with_context(|| format!("同步待提交文件失败: {}", path.display()))
 }
 
-fn restore_attachments(report: &AttachmentBackup, idsig: &AttachmentBackup) -> Result<()> {
-    restore_attachment(report)?;
-    restore_attachment(idsig)
-}
-
-fn recovery_failure(
-    recovery: TempDir,
-    primary: anyhow::Error,
-    restore: anyhow::Error,
-) -> anyhow::Error {
-    let path = recovery.keep();
-    anyhow::anyhow!(
-        "提交签名产物失败：{primary}；恢复旧附件也失败：{restore}。恢复副本保留在 {}",
-        path.display()
-    )
-}
-
-fn create_recovery_dir(parent: &Path) -> Result<TempDir> {
-    tempfile::Builder::new()
-        .prefix("shield-recovery-")
-        .tempdir_in(parent)
-        .context("创建签名恢复目录失败")
-}
-
-#[allow(clippy::too_many_arguments)]
-fn commit_signed_outputs(
-    parent: &Path,
-    staged_apk: NamedTempFile,
-    staged_report: Option<NamedTempFile>,
-    staged_idsig: Option<&Path>,
-    final_output: &Path,
-    final_report: &Path,
-    final_idsig: &Path,
-    recovery: Option<TempDir>,
+fn commit_with_attachments(
+    report: Option<NamedTempFile>,
+    idsig: Option<&Path>,
+    output: &Path,
+    apk: bool,
+    key: Option<crate::PendingKey>,
+    commit_main: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    // 恢复副本必须位于输出目录，而不是 MCP 可回收的任务暂存根目录；
-    // 否则回滚失败时 CLI 虽然 keep 了副本，父进程清理后仍会把它删掉。
-    let recovery = match recovery {
-        Some(recovery) => recovery,
-        None => create_recovery_dir(parent)?,
-    };
-    let report_backup = backup_attachment(final_report, recovery.path(), "report.json")?;
-    let idsig_backup = backup_attachment(final_idsig, recovery.path(), "idsig")?;
-
-    if let Err(primary) = commit_attachments(staged_report, staged_idsig, final_report, final_idsig)
-    {
-        return match restore_attachments(&report_backup, &idsig_backup) {
-            Ok(()) => Err(anyhow::anyhow!(
-                "提交签名附件失败，旧附件尚未改变：{primary}"
-            )),
-            Err(restore) => Err(recovery_failure(recovery, primary, restore)),
-        };
+    let mut recovery = create_recovery_dir(output)?;
+    let mut changes = Vec::new();
+    let final_report = crate::protection_report::report_path(output);
+    let final_idsig = idsig_path(output);
+    let mut attachments = vec![(
+        &final_report,
+        report.as_ref().map(|f| f.path()),
+        "report.json",
+    )];
+    if apk {
+        attachments.push((&final_idsig, idsig, "idsig"));
     }
-
-    match staged_apk.persist(final_output) {
-        Ok(_) => Ok(()),
-        Err(error) => {
-            let primary = anyhow::Error::from(error.error)
-                .context(format!("替换最终 APK 失败: {}", final_output.display()));
-            match restore_attachments(&report_backup, &idsig_backup) {
-                Ok(()) => Err(anyhow::anyhow!(
-                    "替换最终 APK 失败，旧 APK 保持不变，旧附件已恢复：{primary}"
-                )),
-                Err(restore) => Err(recovery_failure(recovery, primary, restore)),
+    // 记录旧附件是否存在，供进程意外中断后的人工恢复使用。绝不写入密钥内容。
+    let mut manifest = serde_json::json!({"output":output.file_name().unwrap().to_string_lossy(),
+        "offline_record":key.is_some()});
+    for (path, _, name) in &attachments {
+        reject_output_symlink(path)?;
+        let exists = path.try_exists()?;
+        manifest[*name] = exists.into();
+        if exists {
+            let backup = recovery.path().join(name);
+            fs::copy(path, &backup).context("备份旧附件失败")?;
+            sync_output(&backup).context("同步旧附件备份失败")?;
+        }
+    }
+    let pending = recovery.path().join("pending.json");
+    fs::write(&pending, serde_json::to_vec(&manifest)?)?;
+    sync_output(&pending)?;
+    // 首次修改目标前停用自动清理。异常展开时保留副本，由用户核对。
+    recovery.disable_cleanup(true);
+    let mut published = None;
+    let result = (|| -> Result<()> {
+        for (path, source, name) in attachments {
+            let installed = source.map(same_file::Handle::from_path).transpose()?;
+            if let Some(source) = source {
+                fs::rename(source, path)
+                    .with_context(|| format!("提交附件失败: {}", path.display()))?;
+            } else if path.try_exists()? {
+                fs::remove_file(path).context("撤下过期附件失败")?;
+            } else {
+                continue;
+            }
+            changes.push((path, name, installed));
+        }
+        if let Some(key) = key {
+            let identity = same_file::Handle::from_file(key.file.as_file().try_clone()?)?;
+            key.file
+                .persist_noclobber(&key.path)
+                .map_err(|e| e.error)
+                .context("无法提交预置记录，请使用不存在的新路径")?;
+            published = Some((key.path, identity));
+        }
+        commit_main()
+    })();
+    if let Err(primary) = result {
+        let mut errors = Vec::new();
+        if let Some((path, identity)) = published {
+            let removed = same_file::Handle::from_path(&path).and_then(|actual| {
+                if identity != actual {
+                    return Err(std::io::Error::other("预置记录被替换，已保留"));
+                }
+                fs::remove_file(&path)
+            });
+            if let Err(e) = removed {
+                errors.push(format!("预置记录: {e}"));
             }
         }
+        for (path, name, installed) in changes.into_iter().rev() {
+            // 外部程序可能在提交期间替换附件。仅撤销仍属于本任务的变更。
+            let unchanged = match fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_file() => same_file::Handle::from_path(path)
+                    .is_ok_and(|current| installed.as_ref() == Some(&current)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => installed.is_none(),
+                _ => false,
+            };
+            if !unchanged {
+                errors.push(format!("{name}: 附件已变化或无法核对，已保留现场"));
+                continue;
+            }
+            let restore = if manifest[name] == true {
+                // 保留原备份，直到所有恢复步骤都完成。
+                let temp = recovery.path().join(format!("restore-{name}"));
+                let backup = recovery.path().join(name);
+                // 空间不足时优先用同卷硬链接回滚，不支持硬链接时才复制。
+                fs::hard_link(&backup, &temp)
+                    .or_else(|_| fs::copy(&backup, &temp).map(|_| ()))
+                    .and_then(|_| fs::rename(temp, path))
+            } else {
+                fs::remove_file(path)
+            };
+            if let Err(e) = restore {
+                errors.push(format!("{name}: {e}"));
+            }
+        }
+        if !errors.is_empty() {
+            anyhow::bail!(
+                "提交失败：{primary:#}；恢复失败：{}。恢复副本保留在 {}",
+                errors.join("，"),
+                recovery.keep().display()
+            );
+        }
+        recovery.disable_cleanup(false);
+        anyhow::bail!("提交失败，旧附件已恢复：{primary:#}");
     }
+    recovery.disable_cleanup(false);
+    Ok(())
 }
 
-fn commit_attachments(
-    staged_report: Option<NamedTempFile>,
-    staged_idsig: Option<&Path>,
-    final_report: &Path,
-    final_idsig: &Path,
+pub fn commit_aab(
+    staged: NamedTempFile,
+    report: Option<NamedTempFile>,
+    output: &Path,
 ) -> Result<()> {
-    if let Some(staged_report) = staged_report {
-        if final_report.exists() {
-            fs::remove_file(final_report)
-                .with_context(|| format!("删除旧保护报告失败: {}", final_report.display()))?;
-        }
-        staged_report.persist(final_report).map_err(|error| {
-            anyhow::Error::from(error.error)
-                .context(format!("提交保护报告失败: {}", final_report.display()))
-        })?;
-    } else if final_report.exists() {
-        fs::remove_file(final_report)
-            .with_context(|| format!("删除旧保护报告失败: {}", final_report.display()))?;
-    }
-
-    if let Some(staged_idsig) = staged_idsig {
-        if final_idsig.exists() {
-            fs::remove_file(final_idsig)
-                .with_context(|| format!("删除旧 V4 附件失败: {}", final_idsig.display()))?;
-        }
-        fs::rename(staged_idsig, final_idsig)
-            .with_context(|| format!("提交 V4 附件失败: {}", final_idsig.display()))?;
-    } else if final_idsig.exists() {
-        fs::remove_file(final_idsig)
-            .with_context(|| format!("删除旧 V4 附件失败: {}", final_idsig.display()))?;
-    }
-    Ok(())
+    commit_outputs(staged, report, None, output, false, None)
 }
 
 fn bool_str(b: bool) -> &'static str {
@@ -742,6 +902,16 @@ mod tests {
                 }
             },
             &java,
+            Some(
+                crate::offline_key::stage(
+                    &root.path().join("private.json"),
+                    "fixture",
+                    "sig",
+                    "token",
+                    &[0; 32],
+                )
+                .unwrap(),
+            ),
         );
 
         assert!(result.is_err());
@@ -750,6 +920,7 @@ mod tests {
             fs::read(root.path().join("release.apk.idsig")).unwrap(),
             b"old-idsig"
         );
+        assert!(!root.path().join("private.json").exists());
         assert_eq!(staging_entries(root.path()), 0);
     }
 
@@ -769,6 +940,16 @@ mod tests {
             &signing_options(root.path(), output.clone()),
             |_| Ok(()),
             &java,
+            Some(
+                crate::offline_key::stage(
+                    &root.path().join("private.json"),
+                    "fixture",
+                    "sig",
+                    "token",
+                    &[0; 32]
+                )
+                .unwrap()
+            ),
         )
         .is_err());
         assert_eq!(fs::read(&output).unwrap(), b"old-apk");
@@ -776,6 +957,7 @@ mod tests {
             fs::read(root.path().join("failed.apk.idsig")).unwrap(),
             b"old-idsig"
         );
+        assert!(!root.path().join("private.json").exists());
         assert_eq!(staging_entries(root.path()), 0);
     }
 
@@ -888,7 +1070,7 @@ mod tests {
     #[test]
     fn 恢复目录固定在输出目录() {
         let dir = tempfile::tempdir().unwrap();
-        let recovery = create_recovery_dir(dir.path()).unwrap();
+        let recovery = create_recovery_dir(&dir.path().join("app.apk")).unwrap();
         assert!(recovery.path().starts_with(dir.path()));
         assert!(recovery
             .path()
@@ -910,14 +1092,12 @@ mod tests {
         std::io::Write::write_all(&mut staged_report, b"new-report").unwrap();
         let staged_idsig = temp_file(dir.path(), "staged.idsig", b"new-idsig");
 
-        commit_signed_outputs(
-            dir.path(),
+        commit_outputs(
             staged,
             Some(staged_report),
             Some(&staged_idsig),
             &final_apk,
-            &final_report,
-            &final_idsig,
+            true,
             None,
         )
         .unwrap();
@@ -936,17 +1116,7 @@ mod tests {
         let mut staged = NamedTempFile::new_in(dir.path()).unwrap();
         std::io::Write::write_all(&mut staged, b"new-apk").unwrap();
 
-        commit_signed_outputs(
-            dir.path(),
-            staged,
-            None,
-            None,
-            &final_apk,
-            &final_report,
-            &final_idsig,
-            None,
-        )
-        .unwrap();
+        commit_outputs(staged, None, None, &final_apk, true, None).unwrap();
 
         assert_eq!(fs::read(&final_apk).unwrap(), b"new-apk");
         assert!(!final_report.exists());
@@ -966,22 +1136,219 @@ mod tests {
         std::io::Write::write_all(&mut staged_report, b"new-report").unwrap();
         let staged_idsig = temp_file(dir.path(), "staged.idsig", b"new-idsig");
 
-        let error = commit_signed_outputs(
-            dir.path(),
+        let error = commit_outputs(
             staged,
             Some(staged_report),
             Some(&staged_idsig),
             &final_apk,
-            &final_report,
-            &final_idsig,
+            true,
             None,
         )
         .unwrap_err();
 
-        assert!(error.to_string().contains("旧 APK 保持不变"));
+        assert!(error.to_string().contains("原文件保持不变"));
         assert_eq!(fs::read(&final_report).unwrap(), b"old-report");
         assert_eq!(fs::read(&final_idsig).unwrap(), b"old-idsig");
         assert!(final_apk.is_dir());
+    }
+
+    #[test]
+    fn 预置记录与主包一同提交且失败可原路径重试() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let out = dir.join("out.apk");
+        let record = dir.join("offline.json");
+        let stage = || {
+            crate::offline_key::stage(&record, "fixture", "signature", "token", &[7; 32]).unwrap()
+        };
+        let report = temp_file(dir, "out.apk.protection.json", b"old");
+        let idsig = temp_file(dir, "out.apk.idsig", b"old");
+        let run = |key| {
+            commit_outputs(
+                NamedTempFile::new_in(dir).unwrap(),
+                None,
+                None,
+                &out,
+                true,
+                Some(key),
+            )
+        };
+        fs::create_dir(&out).unwrap();
+        assert!(run(stage()).is_err());
+        assert!(!record.exists());
+        assert_eq!(fs::read(&report).unwrap(), b"old");
+        assert_eq!(fs::read(&idsig).unwrap(), b"old");
+        fs::remove_dir(&out).unwrap();
+        let key = stage();
+        fs::write(&record, b"admin").unwrap();
+        assert!(run(key).is_err());
+        assert_eq!(fs::read(&record).unwrap(), b"admin");
+        assert_eq!(fs::read(&report).unwrap(), b"old");
+        assert!(!out.exists());
+        fs::remove_file(&record).unwrap();
+        run(stage()).unwrap();
+        assert!(out.is_file() && record.is_file());
+        assert!(!report.exists() && !idsig.exists());
+    }
+
+    #[test]
+    fn aab_替换失败恢复旧报告且不处理同名签名附件() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let out = dir.join("out.aab");
+        let report = temp_file(dir, "out.aab.protection.json", b"old-report");
+        let idsig = temp_file(dir, "out.aab.idsig", b"unrelated");
+        fs::create_dir(&out).unwrap();
+        let new_report = NamedTempFile::new_in(dir).unwrap();
+        assert!(commit_aab(NamedTempFile::new_in(dir).unwrap(), Some(new_report), &out).is_err());
+        assert_eq!(fs::read(&report).unwrap(), b"old-report");
+        assert_eq!(fs::read(&idsig).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn 未完成的提交不能被新任务清理() {
+        let root = tempfile::tempdir().unwrap();
+        let output = temp_file(root.path(), "app.apk", b"old");
+        let recovery = create_recovery_dir(&output).unwrap();
+        let saved = temp_file(recovery.path(), "report.json", b"backup");
+        let staged = NamedTempFile::new_in(root.path()).unwrap();
+        assert!(commit_outputs(staged, None, None, &output, true, None).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"old");
+        assert_eq!(fs::read(&saved).unwrap(), b"backup");
+    }
+
+    fn saved_recovery(dir: &Path) -> PathBuf {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("shield-recovery-")
+            })
+            .expect("恢复目录应保留")
+            .path()
+    }
+
+    #[test]
+    fn 空间不足时恢复旧附件且不覆盖另一个程序后来写入的文件() {
+        for replaced in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let out = temp_file(dir, "app.apk", b"old-apk");
+            let report = temp_file(dir, "app.apk.protection.json", b"old-report");
+            let idsig = temp_file(dir, "app.apk.idsig", b"old-signature");
+            let new_report = NamedTempFile::new_in(dir).unwrap();
+            fs::write(new_report.path(), b"new-report").unwrap();
+            let err = commit_with_attachments(Some(new_report), None, &out, true, None, || {
+                assert_eq!(fs::read(&report).unwrap(), b"new-report");
+                assert!(!idsig.exists());
+                if replaced {
+                    let other = temp_file(dir, "other", b"external");
+                    fs::rename(other, &report).unwrap();
+                }
+                anyhow::bail!("模拟主包写入空间不足")
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("空间不足"));
+            assert_eq!(fs::read(out).unwrap(), b"old-apk");
+            assert_eq!(fs::read(idsig).unwrap(), b"old-signature");
+            if replaced {
+                assert_eq!(fs::read(report).unwrap(), b"external");
+                assert!(err.contains("恢复失败"));
+                let saved = saved_recovery(dir);
+                assert_eq!(fs::read(saved.join("report.json")).unwrap(), b"old-report");
+                assert!(err.contains(saved.to_str().unwrap()));
+            } else {
+                assert_eq!(fs::read(report).unwrap(), b"old-report");
+                assert!(err.contains("旧附件已恢复"));
+            }
+        }
+    }
+
+    #[test]
+    fn 提交中进程退出释放写锁且保留恢复副本() {
+        const CHILD: &str = "SHELLSMITH_TEST_EXIT_AT_COMMIT";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let out = root.join("interrupted.apk");
+            assert_eq!(fs::read(&out).unwrap(), b"fixture-before-exit");
+            let _lease = reserve_outputs(&[], &out, None, true).unwrap();
+            let report = NamedTempFile::new_in(&root).unwrap();
+            fs::write(report.path(), b"new-report").unwrap();
+            commit_with_attachments(Some(report), None, &out, true, None, || {
+                std::process::exit(73)
+            })
+            .unwrap();
+            unreachable!();
+        }
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let out = temp_file(dir, "interrupted.apk", b"fixture-before-exit");
+        let report = temp_file(dir, "interrupted.apk.protection.json", b"old-report");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("signing::tests::提交中进程退出释放写锁且保留恢复副本")
+            .env(CHILD, dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(73));
+        assert_eq!(fs::read(&out).unwrap(), b"fixture-before-exit");
+        assert_eq!(fs::read(&report).unwrap(), b"new-report");
+        let saved = saved_recovery(dir);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(saved.join("pending.json")).unwrap()).unwrap();
+        assert_eq!(manifest["report.json"], true);
+        let _lease = reserve_outputs(&[], &out, None, true).unwrap();
+        assert!(commit_outputs(
+            NamedTempFile::new_in(dir).unwrap(),
+            None,
+            None,
+            &out,
+            true,
+            None
+        )
+        .is_err());
+        assert_eq!(fs::read(saved.join("report.json")).unwrap(), b"old-report");
+    }
+
+    #[test]
+    fn 任务运行期间独占包和附件且退出后允许重试() {
+        let root = tempfile::tempdir().unwrap();
+        let file = |name: &str| root.path().join(name);
+        let aab = file("release.aab");
+        let apks = file("release.apks");
+        let first = reserve_outputs(&[], &aab, Some(&apks), false).unwrap();
+        for path in [&aab, &apks, &file("release.aab.protection.json")] {
+            assert!(
+                reserve_distinct_paths(&[], &[path]).is_err(),
+                "未阻止并发写入"
+            );
+        }
+        assert!(reserve_outputs(&[], &file("other.aab"), None, false).is_ok());
+        drop(first);
+        assert!(reserve_outputs(&[], &aab, Some(&apks), false).is_ok());
+    }
+
+    #[test]
+    fn 拒绝输入别名和附件路径冲突() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let input = temp_file(dir, "input.apk", b"source");
+        let alias = dir.join("alias.apk");
+        fs::hard_link(&input, &alias).unwrap();
+        assert!(reserve_outputs(&[&input], &alias, None, true).is_err());
+        let output = dir.join("output.apk");
+        for name in [
+            "output.apk",
+            "./output.apk.protection.json",
+            "output.apk.idsig",
+        ] {
+            assert!(reserve_outputs(&[&input], &output, Some(&dir.join(name)), true).is_err());
+        }
+        assert!(reserve_outputs(&[&input], &output, Some(&dir.join("record.json")), true).is_ok());
     }
 
     #[test]

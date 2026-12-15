@@ -153,6 +153,7 @@ export type ApkPreflightCheck = {
 };
 
 export type ApkPreflightFacts = {
+  application_id?: string | null;
   apk_size: number;
   dex_count: number;
   dex_total_size: number;
@@ -460,9 +461,9 @@ export const api = {
   checkApk: (path: string, runtimeMode: "standard" | "android_api19", certificateId?: string | null) =>
     invoke<ApkCheckResult>("check_apk", { path, runtimeMode, certificateId: certificateId ?? null }),
   checkAab: (path: string) => invoke<AabInspection>("check_aab", { path }),
-  protectAab: (request: AabProtectRequest) => invoke<void>("protect_aab", { request }),
+  protectAab: (request: AabProtectRequest) => invoke<"succeeded" | "cancelled">("protect_aab", { request }),
   protectApk: (taskId: string, input: string, output: string, runtimeMode: "standard" | "android_api19", environmentPolicy: "compatible" | "strict", protectionProfile: "compat" | "balanced" | "strict", aiResistance: "off" | "balanced" | "high", xopPvm2PackerPath: string | null, xopTrueVmpPrefixes: string[], signedOutput?: string | null, certificateId?: string | null, excludedAbis: string[] = [], sharing: SharingChoice | null = null, runtimeUi: RuntimeUiProtection = defaultRuntimeUi, pvm2RequiredMethods: string | null = null, nativeVmpEvidence: string | null = null, byosProfileId: string | null = null, protectRouteAssets: boolean = false, protectedResourceManifest: string | null = null, nativeSoForceInclude: string[] = [], offlineKeyOutput: string | null = null) =>
-    invoke<void>("protect_apk", {
+    invoke<"succeeded" | "cancelled">("protect_apk", {
       request: {
         taskId,
         sharing,
@@ -496,7 +497,7 @@ export const api = {
   iosSdkStatus: () => invoke<IosSdkStatus>("ios_sdk_status"),
   prepareIosSdk: (taskId: string, importZip: string | null) =>
     invoke<IosSdkStatus>("prepare_ios_sdk", { taskId, importZip }),
-  cancelProtect: () => invoke<void>("cancel_protect"),
+  cancelProtect: (taskId: string) => invoke<void>("cancel_protect", { taskId }),
   checkFileExists: (path: string) => invoke<boolean>("check_file_exists", { path }),
   showInFolder: (path: string) => invoke<void>("show_in_folder", { path }),
   deleteFile: (path: string) => invoke<void>("delete_file", { path }),

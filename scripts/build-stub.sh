@@ -225,11 +225,12 @@ ORIG_ASSETS_BRIDGE="dev.mocika.shield.loader.MocikaAssets"
 
 OBF_BINLOADER=$(parse_mapping_class "$ORIG_BINLOADER" "$MAPPING_FILE")
 OBF_STUBAPP=$(parse_mapping_class "$ORIG_STUBAPP" "$MAPPING_FILE")
+OBF_STANDARD_FACTORY=$(parse_mapping_class "dev.mocika.shield.loader.StandardComponentFactory" "$MAPPING_FILE")
 OBF_STUB_FACTORY=$(parse_mapping_class "$ORIG_STUB_FACTORY" "$MAPPING_FILE")
 OBF_XOP_BRIDGE=$(parse_mapping_class "$ORIG_XOP_BRIDGE" "$MAPPING_FILE")
 OBF_ASSETS_BRIDGE=$(parse_mapping_class "$ORIG_ASSETS_BRIDGE" "$MAPPING_FILE")
 
-if [ -z "$OBF_BINLOADER" ] || [ -z "$OBF_STUBAPP" ] || [ -z "$OBF_STUB_FACTORY" ] || [ -z "$OBF_XOP_BRIDGE" ] || [ -z "$OBF_ASSETS_BRIDGE" ]; then
+if [ -z "$OBF_BINLOADER" ] || [ -z "$OBF_STUBAPP" ] || [ -z "$OBF_STUB_FACTORY" ] || [ -z "$OBF_STANDARD_FACTORY" ] || [ -z "$OBF_XOP_BRIDGE" ] || [ -z "$OBF_ASSETS_BRIDGE" ]; then
     echo -e "${RED}错误: 无法从 mapping.txt 提取混淆类名${NC}"
     echo -e "${YELLOW}  BinLoader: '${OBF_BINLOADER}', StubApp: '${OBF_STUBAPP}', StubFactory: '${OBF_STUB_FACTORY}'${NC}"
     echo -e "${YELLOW}  请检查 proguard-rules.pro 是否正确配置了 allowobfuscation${NC}"
@@ -469,6 +470,7 @@ cat > "$OUTPUT_DIR/metadata.json" << EOF
   "build_date": "$BUILD_DATE",
   "stub_dex": "stub-classes.dex",
   "stub_application": "$OBF_STUBAPP_DOTTED",
+  "file_component_factory": "$OBF_STANDARD_FACTORY",
   "compression": "Zstd (level 19)",
   "supported_modes": [
     "traditional",

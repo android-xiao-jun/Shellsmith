@@ -1,7 +1,27 @@
 import { useEffect, useState } from "react";
-import { Check, CircleX, Loader2 } from "lucide-react";
+import { Check, CircleX, Loader2, Square } from "lucide-react";
 import { stepLabels } from "@/components/app/branding";
 import { t, type Locale } from "@/lib/i18n";
+
+import { AppButton } from "@/components/app/common";
+import { api } from "@/lib/tauri";
+import { notifyError } from "@/lib/notify";
+
+export function CancelProtectButton({ locale, taskId }: { locale: Locale; taskId: string }) {
+  const [pending, setPending] = useState(false);
+  async function cancel() {
+    setPending(true);
+    try {
+      await api.cancelProtect(taskId);
+    } catch (error) {
+      setPending(false);
+      notifyError(String(error));
+    }
+  }
+  return <AppButton variant="danger" disabled={pending} onClick={cancel} aria-live="polite">
+    <Square className="h-4 w-4" />{t(locale, pending ? "cancelling" : "cancel")}
+  </AppButton>;
+}
 
 export function ProtectProgressPanel({
   locale,
@@ -14,7 +34,7 @@ export function ProtectProgressPanel({
   finishedAt,
 }: {
   locale: Locale;
-  state: "idle" | "prechecking" | "confirming" | "running" | "done" | "failed";
+  state: "idle" | "prechecking" | "confirming" | "running" | "done" | "failed" | "cancelled";
   currentStep: string;
   currentDetail?: string;
   steps: string[];
@@ -39,7 +59,7 @@ export function ProtectProgressPanel({
   return (
     <aside className="rounded-[14px] border bg-card p-4">
       <div className="mb-3 flex items-center justify-between gap-3">
-        <h2 className="text-sm font-semibold" aria-live="polite">{t(locale, state === "failed" || state === "done" || state === "running" ? state : "ready")}</h2>
+        <h2 className="text-sm font-semibold" aria-live="polite">{t(locale, state === "cancelled" || state === "failed" || state === "done" || state === "running" ? state : "ready")}</h2>
         {showProgress && <span className="text-xs tabular-nums text-muted-foreground">{percent}%{elapsed ? ` · ${elapsed}` : ""}</span>}
       </div>
       <div className="mb-4 h-2 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary transition-[width]" style={{ width: `${percent}%` }} /></div>

@@ -272,6 +272,10 @@ case "$cmd" in
       exec 1>&-
     fi
     sleep "${FAKE_SHIELD_SLEEP:-0.05}"
+    if [ -n "$FAKE_EXIT_MARK" ]; then
+      # CLI 先退出，子进程暂时持有管道，模拟 MCP 仍在读取尾部日志。
+      (sleep 0.05; touch "$FAKE_EXIT_MARK"; sleep 0.4) &
+    fi
     if [ "${FAKE_SHIELD_FAIL:-0}" = "1" ]; then
       echo '{"type":"error","message":"fake protection failed"}'
       exit 1
@@ -1476,6 +1480,71 @@ fn rejects_output_symlink_escape() {
     assert_eq!(result["isError"], true, "{result}");
     assert!(text(&result).contains("不在允许的目录内"));
     assert_eq!(fs::read(&outside_file).unwrap(), b"outside");
+}
+
+#[test]
+fn auto_sign_rejects_paths_used_by_first_step() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = |name: &str| temp.path().join(name);
+    let cli = write_fake_cli(temp.path());
+    let apk = file("input.apk");
+    let output = file("final.apk");
+    let keystore = file("sign.jks");
+    fs::write(&apk, b"apk").unwrap();
+    fs::write(&keystore, b"ks").unwrap();
+    let mut client = McpClient::start(&cli, &[temp.path()], &[("TEST_KS_PASS", SECRET)]);
+    for resource in [
+        output.clone(),
+        file("final.apk.protection.json"),
+        file("final.apk.idsig"),
+    ] {
+        fs::write(&resource, b"original").unwrap();
+        let result = client.call("shellsmith_protect_apk", json!({
+            "input": apk, "output": output, "resources": resource, "confirm": true,
+            "sign": { "keystore": keystore, "key_alias": "release", "password_env": "TEST_KS_PASS" }
+        }));
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(text(&result).contains("冲突"), "{result}");
+        assert_eq!(fs::read(&resource).unwrap(), b"original");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn late_cancel_keeps_finished_cli_result() {
+    for (fail, expected) in [("0", "succeeded"), ("1", "failed")] {
+        let temp = tempfile::tempdir().unwrap();
+        let cli = write_fake_cli(temp.path());
+        let marker = temp.path().join("exited");
+        let input = temp.path().join("input.apk");
+        fs::write(&input, b"apk").unwrap();
+        let mut client = McpClient::start(
+            &cli,
+            &[temp.path()],
+            &[
+                ("FAKE_EXIT_MARK", marker.to_str().unwrap()),
+                ("FAKE_SHIELD_FAIL", fail),
+            ],
+        );
+        let start = client.call(
+            "shellsmith_protect_apk",
+            json!({
+                "input": input, "output": temp.path().join("result.apk"), "confirm": true
+            }),
+        );
+        let id = start["structuredContent"]["job_id"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(Instant::now() < deadline, "CLI 未退出");
+            thread::sleep(Duration::from_millis(5));
+        }
+        client.call("shellsmith_job_cancel", json!({"job_id": id}));
+        let job = client.wait_job(id);
+        assert_eq!(job["structuredContent"]["status"], expected, "{job}");
+        if expected == "failed" {
+            assert!(text(&job).contains("fake protection failed"), "{job}");
+        }
+    }
 }
 
 #[test]

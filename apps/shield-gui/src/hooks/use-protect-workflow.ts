@@ -27,7 +27,7 @@ import {
   type TaskSnapshot,
 } from "@/lib/tauri";
 
-export type ProtectState = "idle" | "prechecking" | "confirming" | "running" | "done" | "failed";
+export type ProtectState = "idle" | "prechecking" | "confirming" | "running" | "done" | "failed" | "cancelled";
 export type RuntimeMode = "standard" | "android_api19";
 export type EnvironmentPolicy = "compatible" | "strict";
 export type ProtectionProfile = "compat" | "balanced" | "strict";
@@ -49,7 +49,8 @@ export function useProtectWorkflow({
   defaults: ProtectDefaults;
 }) {
   const [input, setInput] = useState("");
-  const sharing = useApplicationSharing(input);
+  const [revision, setRevision] = useState(0);
+  const sharing = useApplicationSharing(input, revision);
   const [outputFilename, setOutputFilenameState] = useState("");
   const [filenameEdited, setFilenameEdited] = useState(false);
   const [outputDirectoryMode, setOutputDirectoryMode] = useState<"source" | "fixed">(defaults.output_directory_mode);
@@ -122,7 +123,18 @@ export function useProtectWorkflow({
     }
   }, [autoSignReady, filenameEdited, input]);
 
+  const lastApplication = useRef<{ id: string | null; revision: number } | undefined>(undefined);
+  const clearApplicationOptions = useCallback(() => {
+    setPvm2RequiredMethods("");
+    setNativeVmpEvidence("");
+    setOfflineKeyOutput("");
+    setNativeSoForceInclude("");
+    setProtectedResourceManifest("");
+    setProtectRouteAssets(false);
+  }, []);
+
   const resetSelection = useCallback(() => {
+    precheckRequest.current += 1;
     setInput("");
     setOutputFilenameState("");
     setFilenameEdited(false);
@@ -145,14 +157,14 @@ export function useProtectWorkflow({
     setAiResistance(defaults.ai_resistance);
     setXopPvm2PackerPath(defaults.xop_pvm2_packer_path);
     setXopTrueVmpPrefixesText(defaults.xop_true_vmp_prefixes.join(", "));
-    setPvm2RequiredMethods("");
-    setNativeVmpEvidence("");
-    setProtectRouteAssets(false);
+    setRuntimeUi(defaults.runtime_ui ?? defaultRuntimeUi);
+    clearApplicationOptions();
+    lastApplication.current = undefined;
     setOutputDirectoryMode(defaults.output_directory_mode);
     setFixedOutputDirectory(defaults.fixed_output_directory);
     taskId.current = null;
     taskLocked.current = false;
-  }, [defaults]);
+  }, [clearApplicationOptions, defaults]);
 
   const setOutputFilename = useCallback((filename: string) => {
     if (!taskLocked.current) {
@@ -166,23 +178,26 @@ export function useProtectWorkflow({
       if (taskLocked.current) {
         return;
       }
-      setWarning("");
-      setError("");
-      setPvm2Failure(null);
-      setPrecheck("");
-      setPreflight(null);
-      setCurrentStep("");
       if (!isApk(path)) {
         const message = t(locale, "onlyApk");
         setWarning(message);
         notifyError(message);
         return;
       }
+      if (input && input !== path) resetSelection();
+      precheckRequest.current += 1;
+      setRevision((value) => value + 1);
+      setWarning("");
+      setPreflight(null);
+      setPrecheck("");
+      setError("");
+      setPvm2Failure(null);
+      setCurrentStep("");
       setInput(path);
       setFilenameEdited(false);
       setOutputFilenameState(protectedOutputFilename(path, Boolean(certificate)));
     },
-    [certificate, locale],
+    [certificate, input, locale, resetSelection],
   );
 
   const runPrecheck = useCallback(
@@ -196,6 +211,13 @@ export function useProtectWorkflow({
         if (request !== precheckRequest.current) {
           return;
         }
+        // 同一路径可能已被另一应用覆盖。仅在最新预检确认同一应用时复用专属配置。
+        const previous = lastApplication.current;
+        const id = result.facts.application_id || null;
+        if (previous && (previous.id !== id || (!id && previous.revision !== revision))) {
+          clearApplicationOptions();
+        }
+        lastApplication.current = { id, revision };
         setPreflight(result);
         if (result.error) {
           const message = `${t(locale, "readApkFailed")}: ${result.error}`;
@@ -213,7 +235,7 @@ export function useProtectWorkflow({
         setState("idle");
       }
     },
-    [autoSignCertificateId, locale, runtimeMode],
+    [autoSignCertificateId, clearApplicationOptions, locale, revision, runtimeMode],
   );
 
   useEffect(() => {
@@ -235,10 +257,7 @@ export function useProtectWorkflow({
         setCurrentDetail(payload.logs.at(-1)?.message ?? "");
         setStartedAt(payload.started_at_ms);
         setFinishedAt(payload.finished_at_ms ?? null);
-        if (payload.status === "failed") {
-          setError(payload.error ?? t(locale, "failed"));
-          setState("failed");
-        }
+        // 终态以命令返回值为准，进度事件只补充详情。
       }),
     ]);
     return () => { void unlisten.then((items) => items.forEach((fn) => fn())); };
@@ -321,7 +340,7 @@ export function useProtectWorkflow({
       taskId.current = crypto.randomUUID();
 
       // 前端只确定最终输出；自动签名的中间 APK 由后端任务目录管理。
-      await api.protectApk(
+      const status = await api.protectApk(
         taskId.current,
         input,
         output,
@@ -345,6 +364,10 @@ export function useProtectWorkflow({
         runtimeMode === "standard" ? offlineKeyOutput.trim() || null : null,
       );
       setFinishedAt(Date.now());
+      if (status === "cancelled") {
+        setState("cancelled");
+        return;
+      }
       setState("done");
       notifySuccess(t(locale, "protectCompleted"));
     } catch (err) {
@@ -356,13 +379,24 @@ export function useProtectWorkflow({
     } finally {
       if (!started) {
         taskLocked.current = false;
-        setState("idle");
+        setState((current) => current === "confirming" ? "idle" : current);
       }
     }
   }, [byosProfile, aiResistance, autoSignReady, buildInfo, certificate, environmentPolicy, fixedOutputDirectory, input, locale, output, outputDirectoryMode, outputFilenameError, precheck, preflight, protectionProfile, protectRouteAssets, runtimeMode, runtimeUi, sharing, xopPvm2PackerPath, xopTrueVmpPrefixes, pvm2RequiredMethods, nativeVmpEvidence, protectedResourceManifest, nativeSoForceInclude, offlineKeyOutput]);
 
-  const cancel = useCallback(async () => {
-    await api.cancelProtect().catch(() => undefined);
+  const retry = useCallback(() => {
+    taskId.current = null;
+    taskLocked.current = false;
+    setTaskAutoSign(null);
+    setTaskCertificate(null);
+    setExcludedAbis([]);
+    setError("");
+    setPvm2Failure(null);
+    setCurrentStep("");
+    setCurrentDetail("");
+    setPreflight(null);
+    setState("prechecking");
+    setRevision((value) => value + 1);
   }, []);
 
   const effectiveAutoSign = taskAutoSign ?? autoSignReady;
@@ -422,7 +456,8 @@ export function useProtectWorkflow({
     showProgress: Boolean(input) && (state === "running" || state === "done" || state === "failed" || Boolean(currentStep)),
     browse,
     start,
-    cancel,
+    retry,
+    taskId: taskId.current,
     resetSelection,
   };
 }

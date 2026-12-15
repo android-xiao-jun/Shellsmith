@@ -176,6 +176,32 @@ pub(crate) fn run_protect_aab(args: ProtectAabArgs) -> Result<()> {
     run_protect_aab_with_control(args, |_, _| {}, Arc::new(AtomicBool::new(false)))
 }
 
+fn reserve_aab_outputs(args: &ProtectAabArgs) -> Result<shield_core::signing::OutputReservation> {
+    let tools = shield_core::signing::android_input_files(
+        args.apktool.as_deref(),
+        args.resources.as_deref(),
+        args.apksigner.as_deref(),
+        args.runtime_ui.ui_packer.as_deref(),
+        args.protected_resource_manifest
+            .as_ref()
+            .map(|_| shield_core::ByosAuth::DeviceApproval),
+    );
+    let mut inputs = vec![
+        args.input.as_path(),
+        &args.ks,
+        &args.bundletool,
+        &args.aapt2,
+    ];
+    inputs.extend(tools.iter().map(PathBuf::as_path));
+    inputs.extend(args.device_spec.as_deref());
+    inputs.extend(args.protected_resource_manifest.as_deref());
+    inputs.extend(args.pvm2_required_methods.as_deref());
+    inputs.extend(args.native_vmp_evidence.as_deref());
+    inputs.extend(args.xop_packer.as_deref());
+    inputs.extend(args.xop_pvm2_packer.as_deref());
+    shield_core::signing::reserve_outputs(&inputs, &args.output, args.apks_output.as_deref(), false)
+}
+
 pub fn run_protect_aab_with_control(
     args: ProtectAabArgs,
     on_progress: impl Fn(&str, &str) + Send + Sync + 'static,
@@ -210,6 +236,10 @@ pub fn run_protect_aab_with_control(
             anyhow::bail!("{name} 不存在：{}", path.display());
         }
     }
+    if let Some(parent) = args.apks_output.as_deref().and_then(Path::parent) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _outputs = reserve_aab_outputs(&args)?;
     let inspection = inspect_aab(&args.input)?;
     validate_aab_for_module_processing(&inspection)?;
     let mut resource_api_key = None;
@@ -540,7 +570,7 @@ pub fn run_protect_aab_with_control(
             key_alias: args.key_alias.clone(),
             keystore_password: pass.clone(),
             key_password: key_pass.clone(),
-            apksigner_path: args.apksigner,
+            apksigner_path: args.apksigner.clone(),
             keystore_type: match args.ks_type {
                 KeystoreTypeArg::Jks => KeystoreType::Jks,
                 KeystoreTypeArg::Pkcs12 => KeystoreType::Pkcs12,
@@ -605,70 +635,40 @@ pub fn run_protect_aab_with_control(
             manifest,
         )?;
     }
-    if matches!(args.engine, ProtectionEngineArg::Mocika)
-        && (args.xop_pvm2_packer.is_some()
-            || args.native_vmp_evidence.is_some()
-            || args.protected_resource_manifest.is_some())
-    {
+    // 即使未启用方法转换，核心仍会生成带有构建身份和 DEX 摘要的报告。
+    let report = if matches!(args.engine, ProtectionEngineArg::Mocika) {
+        let report = tempfile::NamedTempFile::new_in(staged_aab.path().parent().unwrap())?;
         shield_core::protection_report::rebind_report(
             &protected_apk,
             staged_aab.path(),
-            &shield_core::protection_report::report_path(&args.output),
+            report.path(),
             true,
             Some(&args.input),
         )?;
+        Some(report)
     } else {
-        let obsolete = shield_core::protection_report::report_path(&args.output);
-        if obsolete.exists() {
-            std::fs::remove_file(obsolete)?;
-        }
-    }
-    staged_aab.persist(&args.output).map_err(|e| e.error)?;
+        None
+    };
+    ensure_aab_not_cancelled(&cancel)?;
+    shield_core::signing::commit_aab(staged_aab, report, &args.output)?;
     let mut device_install = "not-requested";
     let mut smoke_test = "not-requested";
     if let Some(apks_output) = args.apks_output.as_ref() {
         on_progress("BuildApks", "生成本地 split APKS 验证包");
-        ensure_aab_not_cancelled(&cancel)?;
-        if args.install_apks {
-            let upload_cert = extract_keystore_cert_fingerprint(
-                &args.ks,
-                &args.key_alias,
-                &pass,
-                Some(match args.ks_type {
-                    KeystoreTypeArg::Jks => "JKS",
-                    KeystoreTypeArg::Pkcs12 => "PKCS12",
-                }),
-            )?;
-            if runtime_cert_sha256.as_deref() != Some(upload_cert.as_str()) {
-                anyhow::bail!(
-                    "不能安装本地 APKS：运行时绑定证书不是 upload key；Play App Signing 证书只能在 Play 分发后验证"
-                );
-            }
-        }
-        run_bundletool_build_apks(
-            &args.bundletool,
-            &args.output,
+        (device_install, smoke_test) = finish_apks(
+            &args,
             apks_output,
-            "default",
-            args.device_spec.as_deref(),
-            Some(&args.ks),
-            Some(&args.key_alias),
-            Some(&pass),
-            Some(&key_pass),
-            None,
-        )?;
-        if args.install_apks {
-            run_install_apks(
-                apks_output.clone(),
-                args.bundletool.clone(),
-                args.device_id.as_deref(),
-            )?;
-            device_install = "completed";
-            if let Some(package) = args.smoke_package.as_deref() {
-                run_device_smoke(package, args.device_id.as_deref())?;
-                smoke_test = "completed";
-            }
-        }
+            runtime_cert_sha256.as_deref(),
+            &pass,
+            &key_pass,
+            &cancel,
+        )
+        .with_context(|| {
+            format!(
+                "AAB 已保存到 {}，后续 APKS 步骤未完成",
+                args.output.display()
+            )
+        })?;
     }
     if args.json {
         let pvm2_in_mocika_stub =
@@ -749,9 +749,82 @@ pub fn run_protect_aab_with_control(
     Ok(())
 }
 
+fn stage_apks(output: &Path) -> Result<tempfile::NamedTempFile> {
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(tempfile::Builder::new()
+        .suffix(".apks")
+        .tempfile_in(parent)?)
+}
+
+fn finish_apks(
+    args: &ProtectAabArgs,
+    apks_output: &Path,
+    runtime_cert_sha256: Option<&str>,
+    pass: &str,
+    key_pass: &str,
+    cancel: &AtomicBool,
+) -> Result<(&'static str, &'static str)> {
+    let mut device_install = "not-requested";
+    let mut smoke_test = "not-requested";
+    ensure_aab_not_cancelled(cancel)?;
+    if args.install_apks {
+        let upload_cert = extract_keystore_cert_fingerprint(
+            &args.ks,
+            &args.key_alias,
+            pass,
+            Some(match args.ks_type {
+                KeystoreTypeArg::Jks => "JKS",
+                KeystoreTypeArg::Pkcs12 => "PKCS12",
+            }),
+        )?;
+        if runtime_cert_sha256 != Some(upload_cert.as_str()) {
+            anyhow::bail!(
+                    "不能安装本地 APKS：运行时绑定证书不是 upload key；Play App Signing 证书只能在 Play 分发后验证"
+                );
+        }
+    }
+    let staged_apks = stage_apks(apks_output)?;
+    run_bundletool_build_apks(
+        &args.bundletool,
+        &args.output,
+        staged_apks.path(),
+        "default",
+        args.device_spec.as_deref(),
+        Some(&args.ks),
+        Some(&args.key_alias),
+        Some(pass),
+        Some(key_pass),
+        None,
+    )?;
+    ensure_aab_not_cancelled(cancel)?;
+    shield_core::signing::sync_output(staged_apks.path())?;
+    ensure_aab_not_cancelled(cancel)?;
+    staged_apks.persist(apks_output).map_err(|e| e.error)?;
+    if args.install_apks {
+        ensure_aab_not_cancelled(cancel)?;
+        run_install_apks(
+            apks_output.to_path_buf(),
+            args.bundletool.clone(),
+            args.device_id.as_deref(),
+        )
+        .context("APKS 已生成，安装失败")?;
+        device_install = "completed";
+        if let Some(package) = args.smoke_package.as_deref() {
+            ensure_aab_not_cancelled(cancel)?;
+            run_device_smoke(package, args.device_id.as_deref())
+                .context("APKS 已安装，启动验证失败")?;
+            smoke_test = "completed";
+        }
+    }
+    Ok((device_install, smoke_test))
+}
+
 fn ensure_aab_not_cancelled(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
-        anyhow::bail!("已取消")
+        anyhow::bail!(shield_core::ShieldError::Cancelled)
     }
     Ok(())
 }
@@ -1514,10 +1587,18 @@ pub fn run_check_aab(
             .ok()
             .and_then(|manifest| manifest_package(&manifest));
         if let Some(output) = apks_output.as_ref() {
+            if let Some(parent) = output.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut inputs = vec![path.as_path(), bundletool.as_path()];
+            inputs.extend(ks.as_deref());
+            inputs.extend(device_spec.as_deref());
+            let _outputs = shield_core::signing::reserve_distinct_paths(&inputs, &[output])?;
+            let staged = stage_apks(output)?;
             run_bundletool_build_apks(
                 &bundletool,
                 &path,
-                output,
+                staged.path(),
                 &apks_mode,
                 device_spec.as_deref(),
                 ks.as_deref(),
@@ -1526,6 +1607,8 @@ pub fn run_check_aab(
                 None,
                 None,
             )?;
+            shield_core::signing::sync_output(staged.path())?;
+            staged.persist(output).map_err(|e| e.error)?;
             "validated-and-apks-built"
         } else {
             "validated"
@@ -1672,8 +1755,8 @@ fn run_bundletool_build_apks(
             String::from_utf8_lossy(&output_result.stderr).trim()
         );
     }
-    if !output.is_file() {
-        anyhow::bail!("bundletool 未生成 APKS：{}", output.display());
+    if !output.is_file() || output.metadata()?.len() == 0 {
+        anyhow::bail!("bundletool 未生成有效 APKS：{}", output.display());
     }
     Ok(())
 }
@@ -1776,12 +1859,26 @@ pub(crate) fn run_check_keystore(ks: PathBuf, alias: String, ks_pass: String) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn 取消保留类型且不误判后处理失败() {
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let err = super::ensure_aab_not_cancelled(&cancel)
+            .unwrap_err()
+            .context("AAB 已保存");
+        assert!(matches!(
+            err.downcast_ref::<shield_core::ShieldError>(),
+            Some(shield_core::ShieldError::Cancelled)
+        ));
+        assert!(anyhow::anyhow!("提交失败")
+            .downcast_ref::<shield_core::ShieldError>()
+            .is_none());
+    }
     use super::{
         extract_aab_modules, extract_proto_apk_module, manifest_package,
-        normalize_runtime_certificate, run_bundletool_build_apks, run_install_apks,
-        run_protect_aab, run_protect_xop, validate_asset_pack_manifest,
+        normalize_runtime_certificate, reserve_aab_outputs, run_bundletool_build_apks,
+        run_install_apks, run_protect_aab, run_protect_xop, validate_asset_pack_manifest,
         validate_bundle_config_json, validate_dynamic_feature_manifest, AssetPackDelivery,
-        DynamicFeatureDelivery,
+        DynamicFeatureDelivery, ProtectAabArgs,
     };
     use std::io::Write;
 
@@ -2004,6 +2101,56 @@ mod tests {
             validate_dynamic_feature_manifest("feature", conditional).unwrap(),
             DynamicFeatureDelivery::Conditional
         );
+    }
+
+    #[test]
+    fn aab_拒绝把包或报告写入资源工具和配置路径() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let mut args = ProtectAabArgs {
+            input: file("input.aab"),
+            output: file("output.aab"),
+            apks_output: Some(file("output.apks")),
+            ks: file("key.p12"),
+            bundletool: file("bundletool.jar"),
+            aapt2: file("aapt2"),
+            resources: Some(file("resources.zip")),
+            device_spec: Some(file("device.json")),
+            protected_resource_manifest: Some(file("manifest.json")),
+            ..Default::default()
+        };
+        for name in [
+            "input.aab",
+            "key.p12",
+            "bundletool.jar",
+            "aapt2",
+            "resources.zip",
+            "device.json",
+            "manifest.json",
+        ] {
+            std::fs::write(file(name), name).unwrap();
+        }
+        drop(reserve_aab_outputs(&args).unwrap());
+        for name in [
+            "input.aab",
+            "key.p12",
+            "bundletool.jar",
+            "aapt2",
+            "resources.zip",
+            "device.json",
+            "manifest.json",
+        ] {
+            args.apks_output = Some(file(name));
+            assert!(reserve_aab_outputs(&args).is_err(), "{name}");
+            assert_eq!(std::fs::read(file(name)).unwrap(), name.as_bytes());
+        }
+        args.apks_output = None;
+        args.output = file("aapt2");
+        assert!(reserve_aab_outputs(&args).is_err());
+        args.output = file("output.aab");
+        let report = shield_core::protection_report::report_path(&args.output);
+        std::fs::hard_link(file("resources.zip"), &report).unwrap();
+        assert!(reserve_aab_outputs(&args).is_err());
     }
 
     #[test]

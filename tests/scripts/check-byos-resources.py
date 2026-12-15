@@ -5,12 +5,23 @@ from pathlib import Path
 import sys
 import zipfile
 
+
+def check_standard_factory(filename, metadata, dex):
+    factory = metadata.get('file_component_factory')
+    if not factory or metadata.get('memory_dex') is not False:
+        raise ValueError(f'{filename} 缺少标准组件工厂或模式不符，请重建配套资源')
+    descriptor = ('L' + factory.replace('.', '/') + ';').encode()
+    if descriptor not in dex or factory == metadata.get('stub_application'):
+        raise ValueError(f'{filename} 的组件工厂与 DEX 不匹配')
+
+
 root = Path(__file__).resolve().parents[2]
 resources = Path(sys.argv[1]) if len(sys.argv) > 1 else root / 'shield-stub/build/outputs/resources'
 for filename, mode, play in [('resources.zip', None, False), ('resources-byos.zip', 'device_approval', False), ('resources-byos-play.zip', 'play_integrity', True)]:
     with zipfile.ZipFile(resources / filename) as archive:
         metadata = json.loads(archive.read('metadata.json'))
         dex = archive.read('stub-classes.dex')
+        check_standard_factory(filename, metadata, dex)
         assert dex.startswith(b'dex\n'), filename
         assert bool(metadata.get('byos_remote_key')) == bool(mode), filename
         assert metadata.get('native_so_format') == 4, filename
@@ -35,7 +46,9 @@ for filename in ('resources-api19.zip', 'resources-memory-required.zip', 'resour
     with zipfile.ZipFile(resources / filename) as archive:
         metadata = json.loads(archive.read('metadata.json'))
         assert metadata.get('native_archive_refs') is (filename != 'resources-api19.zip'), filename
-        if filename != 'resources-api19.zip':
+        if filename == 'resources-api19.zip':
+            check_standard_factory(filename, metadata, archive.read('stub-classes.dex'))
+        else:
             dex = archive.read('stub-classes.dex')
             assert b'archiveLibrary' in dex, filename
 config = json.loads((root / 'apps/shield-gui/src-tauri/tauri.conf.json').read_text())

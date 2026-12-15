@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::AtomicBool, Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Window};
 
@@ -34,6 +34,8 @@ pub(crate) struct TaskLog {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct TaskSnapshot {
+    #[serde(skip)]
+    cancel: Arc<AtomicBool>,
     pub(crate) task_id: String,
     pub(crate) kind: TaskKind,
     pub(crate) status: TaskStatus,
@@ -55,6 +57,13 @@ pub(crate) struct TaskSnapshot {
 pub(crate) struct TaskManager(Arc<Mutex<BTreeMap<String, TaskSnapshot>>>);
 
 impl TaskManager {
+    pub(crate) fn protection_cancel(&self, task_id: &str) -> Result<Arc<AtomicBool>, String> {
+        self.snapshot(task_id)?
+            .filter(|task| task.kind == TaskKind::Protect && task.status == TaskStatus::Running)
+            .map(|task| task.cancel)
+            .ok_or_else(|| "未找到正在执行的加固任务".into())
+    }
+
     pub(crate) fn updating(&self) -> bool {
         self.0
             .lock()
@@ -89,6 +98,7 @@ impl TaskManager {
         }
         let now = now_ms();
         let snapshot = TaskSnapshot {
+            cancel: Arc::default(),
             task_id: task_id.clone(),
             kind,
             status: TaskStatus::Running,
@@ -141,7 +151,9 @@ impl TaskManager {
         }
         let snapshot = task.clone();
         drop(tasks);
-        emit_snapshot(window, &snapshot)
+        // 进度已写入快照，事件投递失败不应取消正在进行的操作。
+        let _ = emit_snapshot(window, &snapshot);
+        Ok(())
     }
 
     pub(crate) fn protected(&self, task_id: &str, signing_started: bool) -> Result<(), String> {
