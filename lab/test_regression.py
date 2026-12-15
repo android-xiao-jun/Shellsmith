@@ -168,7 +168,28 @@ class ReleaseRegression(unittest.TestCase):
             import device
         with patch.object(device, "shell", return_value="1"), patch("time.sleep"):
             with self.assertRaises(RuntimeError):
-                device.offline()
+                device.offline(28)
+
+    def test_新系统离线必须核对飞行模式及实际网络(self):
+        with patch.dict(os.environ, LAB_DATA=str(self.root), LAB_BUNDLE=str(self.root)):
+            import device
+        state = {
+            ("svc", "wifi", "disable"): "",
+            ("cmd", "connectivity", "airplane-mode", "enable"): "",
+            ("settings", "get", "global", "wifi_on"): "0",
+            ("cmd", "connectivity", "airplane-mode"): "enabled",
+            ("dumpsys", "connectivity"): "  Active default network: none\n",
+        }
+        with patch.object(device, "shell", side_effect=lambda *args: state[args]), patch("time.sleep"):
+            device.offline(35)
+            for command, value in [
+                (("dumpsys", "connectivity"), "Active default network: 101"),
+                (("dumpsys", "connectivity"), ""),
+                (("cmd", "connectivity", "airplane-mode"), "disabled"),
+                (("settings", "get", "global", "wifi_on"), "1"),
+            ]:
+                with patch.dict(state, {command: value}), self.assertRaises(RuntimeError):
+                    device.offline(35)
 
     def test_崩溃只归属同一包(self):
         with patch.dict(os.environ, LAB_DATA=str(self.root), LAB_BUNDLE=str(self.root)):

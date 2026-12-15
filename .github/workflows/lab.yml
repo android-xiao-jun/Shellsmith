@@ -147,7 +147,7 @@ jobs:
 
   report:
     needs: [plan, test]
-    if: always() && needs.plan.outputs.tag != ''
+    if: ${{ !cancelled() && needs.plan.outputs.tag != '' }}
     name: 逐应用报告 · ${{ needs.plan.outputs.tag }}
     runs-on: ubuntu-24.04
     outputs:
@@ -183,9 +183,9 @@ jobs:
   publish:
     needs: [plan, report]
     if: >-
-      always() && github.ref == 'refs/heads/main' &&
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.publish)) &&
-      needs.report.result == 'success'
+      needs.report.result == 'success' }}
     permissions:
       contents: write
     runs-on: ubuntu-24.04
@@ -211,7 +211,7 @@ jobs:
   verdict:
     name: 应用回归 · ${{ needs.plan.outputs.tag }}
     needs: [plan, test, report, publish]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
       - name: 核对全部应用及报告发布状态

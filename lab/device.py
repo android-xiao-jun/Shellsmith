@@ -26,20 +26,39 @@ def shell(*args):
     return adb("shell", *args)
 
 
-def offline():
-    # 开机标志可能早于电话服务就绪。离线状态无法确认时不得安装样本。
-    for attempt in range(5):
+def offline(api):
+    # 在 API 35 上直接关闭无线电并检查实际默认网络。移动数据偏好不代表当前连接。
+    reason = "等待网络服务"
+    for attempt in range(12):
         try:
+            reason = "关闭 Wi-Fi"
             shell("svc", "wifi", "disable")
-            shell("svc", "data", "disable")
+            if api == 35:
+                reason = "开启飞行模式"
+                shell("cmd", "connectivity", "airplane-mode", "enable")
+            else:
+                reason = "关闭移动数据"
+                shell("svc", "data", "disable")
             time.sleep(1)
-            if (shell("settings", "get", "global", "wifi_on") == "0"
-                    and shell("settings", "get", "global", "mobile_data") == "0"):
-                return
+            reason = "核对 Wi-Fi"
+            if shell("settings", "get", "global", "wifi_on") == "0":
+                if api == 35:
+                    reason = "核对飞行模式"
+                    if shell("cmd", "connectivity", "airplane-mode") == "enabled":
+                        reason = "核对默认网络"
+                        state = shell("dumpsys", "connectivity")
+                        if re.search(r"(?m)^[ \t]*Active default network: none[ \t]*$", state):
+                            return
+                else:
+                    reason = "核对移动数据"
+                    if shell("settings", "get", "global", "mobile_data") == "0":
+                        return
         except (RuntimeError, subprocess.TimeoutExpired):
             pass
+        if attempt in (4, 11):
+            print("模拟器离线检查未通过", reason, attempt + 1, flush=True)
         time.sleep(2)
-    raise RuntimeError("无法确认模拟器离线")
+    raise RuntimeError(f"无法确认模拟器离线（{reason}）")
 
 
 @contextmanager
@@ -88,7 +107,7 @@ def emulator(log, home, avd, api, variant):
                 raise RuntimeError("模拟器启动超时")
             if adb("emu", "avd", "name").splitlines()[0] != avd or shell("getprop", "ro.kernel.qemu") != "1":
                 raise RuntimeError("实验模拟器身份不匹配")
-            offline()
+            offline(api)
             shell("input", "keyevent", "KEYCODE_WAKEUP")
             shell("wm", "dismiss-keyguard")
             # 干净系统首次进入全屏时的手势教学会抢走应用焦点。仅在只读 AVD 预置教学状态。
