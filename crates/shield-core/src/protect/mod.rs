@@ -1,4 +1,5 @@
 pub(crate) mod cache_identity;
+pub(crate) mod decoded_manifest;
 pub(crate) mod dex;
 pub(crate) mod manifest;
 pub(crate) mod native_alias;

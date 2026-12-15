@@ -21,6 +21,7 @@ public class StubApp extends Application {
             "dev.mocika.shield.ORIGINAL_COMPONENT_FACTORY";
 
     private Application realApp;
+    private volatile boolean applicationReady;
     private MemoryRuntimeProfiler startupProfiler;
     private boolean componentFactoryActive;
     private final List<ActivityLifecycleCallbacks> pendingActivityCallbacks = new ArrayList<>();
@@ -142,6 +143,7 @@ public class StubApp extends Application {
         if (realApp == null) return;
         transferCallbacksTo(realApp);
         replaceAppReferences(realApp);
+        applicationReady = true;
         ARouterCompat.prepareARouterRouteMap(this);
         MocikaUi.install(realApp);
         if (startupProfiler != null) startupProfiler.stage("before_application_create", 0, 0);
@@ -201,7 +203,8 @@ public class StubApp extends Application {
 
     @Override
     public Context getApplicationContext() {
-        return realApp != null ? realApp : super.getApplicationContext();
+        // Provider 先于 onCreate 安装。框架完成应用引用切换前，保持 Application 上下文稳定。
+        return applicationReady ? realApp : this;
     }
 
     private static Method findMethod(Class<?> clazz, String name, Class<?>... params)

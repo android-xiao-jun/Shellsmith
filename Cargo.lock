@@ -3677,6 +3677,7 @@ dependencies = [
  "dunce",
  "hkdf",
  "log",
+ "quick-xml",
  "rand 0.9.4",
  "ring",
  "rusqlite",

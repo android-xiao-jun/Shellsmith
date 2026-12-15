@@ -523,6 +523,26 @@ fn protect_apk_inner(
         FailureCode::ToolProcessFailed,
     )
     .map_err(ShieldError::from)?;
+    crate::protect::decoded_manifest::prepare(&apk_dir, || {
+        let resolved = temp_dir.path().join("resource-ids");
+        run_apktool_command(
+            &java,
+            &[
+                "-jar",
+                apktool.to_str().unwrap(),
+                "d",
+                opts.input.to_str().unwrap(),
+                "-o",
+                resolved.to_str().unwrap(),
+                "--no-src",
+                "--res-resolve-mode",
+                "greedy",
+            ],
+            FailureCode::ToolProcessFailed,
+        )?;
+        Ok(fs::read_to_string(resolved.join("AndroidManifest.xml"))?)
+    })
+    .map_err(ShieldError::from)?;
     print_success("解包完成");
     let mut protected_resources =
         if let Some(manifest) = opts.protected_resource_manifest.as_deref() {
