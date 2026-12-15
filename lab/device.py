@@ -26,6 +26,22 @@ def shell(*args):
     return adb("shell", *args)
 
 
+def offline():
+    # 开机标志可能早于电话服务就绪。离线状态无法确认时不得安装样本。
+    for attempt in range(5):
+        try:
+            shell("svc", "wifi", "disable")
+            shell("svc", "data", "disable")
+            time.sleep(1)
+            if (shell("settings", "get", "global", "wifi_on") == "0"
+                    and shell("settings", "get", "global", "mobile_data") == "0"):
+                return
+        except (RuntimeError, subprocess.TimeoutExpired):
+            pass
+        time.sleep(2)
+    raise RuntimeError("无法确认模拟器离线")
+
+
 @contextmanager
 def emulator(log, home, avd, api, variant):
     reserve(2048 * MIB)
@@ -72,8 +88,7 @@ def emulator(log, home, avd, api, variant):
                 raise RuntimeError("模拟器启动超时")
             if adb("emu", "avd", "name").splitlines()[0] != avd or shell("getprop", "ro.kernel.qemu") != "1":
                 raise RuntimeError("实验模拟器身份不匹配")
-            shell("svc", "wifi", "disable")
-            shell("svc", "data", "disable")
+            offline()
             shell("input", "keyevent", "KEYCODE_WAKEUP")
             shell("wm", "dismiss-keyguard")
             # 干净系统首次进入全屏时的手势教学会抢走应用焦点。仅在只读 AVD 预置教学状态。
@@ -91,18 +106,22 @@ def emulator(log, home, avd, api, variant):
                     proc.wait(timeout=45)
 
 
-def tree(pkg):
+def window_nodes():
     for attempt in range(3):
         raw = adb("exec-out", "uiautomator", "dump", "/dev/tty")
         if "null root node returned" not in raw or "</hierarchy>" in raw:
             break
         if attempt < 2:
-            print(pkg, "界面树尚未就绪，重新读取", attempt+1, flush=True)
+            print("界面树尚未就绪，重新读取", attempt+1, flush=True)
             time.sleep(1)
     if "<?xml" not in raw or "</hierarchy>" not in raw:
-        raise RuntimeError("UI Automator 没有返回完整界面树 " + raw[:160])
+        raise Observation("界面树不可读")
     xml = raw[raw.index("<?xml"):raw.index("</hierarchy>")+12]
-    return [n.attrib for n in ET.fromstring(xml).iter("node") if n.get("package") == pkg]
+    return [n.attrib for n in ET.fromstring(xml).iter("node")]
+
+
+def tree(pkg):
+    return [n for n in window_nodes() if n.get("package") == pkg]
 
 
 def fields(nodes):
@@ -161,16 +180,86 @@ def explore(pkg, nodes, result):
         result["exploration"] = ["打开搜索","输入测试词"]
 
 
-def foreground(pkg):
-    focus = shell("dumpsys", "window", "windows")
-    if not any("mCurrentFocus=" in line and " " + pkg + "/" in line for line in focus.splitlines()):
-        # 部分系统只在完整窗口转储中提供焦点。
-        focus = shell("dumpsys", "window")
-        if not any("mCurrentFocus=" in line and " " + pkg + "/" in line for line in focus.splitlines()):
-            current = next((ln.strip() for ln in focus.splitlines() if "mCurrentFocus=" in ln), "未知")
-            raise ValueError("目标窗口未获得焦点 " + current)
-    if not shell("pidof", pkg):
-        raise ValueError("主进程不存在")
+class Observation(ValueError):
+    """只携带允许在报告中公开的分类。"""
+
+
+def focus():
+    for args in [("windows",), ()]:
+        for line in shell("dumpsys", "window", *args).splitlines():
+            if "mCurrentFocus=" in line:
+                return line.strip()
+    return ""
+
+
+def dialog_action(current):
+    if " u0 DeprecatedTargetSdkVersionDialog}" in current:
+        return "android", "button1", "旧版应用警告"
+    for owner in ("com.android.permissioncontroller", "com.google.android.permissioncontroller",
+                  "com.android.packageinstaller", "com.google.android.packageinstaller"):
+        if f" u0 {owner}/" in current and "GrantPermissionsActivity" in current:
+            return owner, "permission_deny_button", "系统权限请求"
+    return None
+
+
+def dismiss(current):
+    # 只在指定系统窗口点击对应的确认或拒绝按钮。不按坐标猜测，不向样本授予权限。
+    owner, button, reason = dialog_action(current)
+    buttons = [button]
+    if button == "permission_deny_button":
+        buttons.append("permission_deny_and_dont_ask_again_button")
+    resources = {package + ":id/" + name for name in buttons
+                 for package in (owner, owner.replace("com.google.", "com."))}
+    candidates = [node for node in window_nodes() if node.get("package") == owner
+                  and node.get("resource-id") in resources
+                  and node.get("enabled") == "true" and node.get("clickable") == "true"]
+    if len(candidates) != 1 or focus() != current:
+        raise Observation(reason)
+    bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", candidates[0].get("bounds", ""))
+    if not bounds:
+        raise Observation(reason)
+    x, y, right, bottom = map(int, bounds.groups())
+    if right <= x or bottom <= y:
+        raise Observation(reason)
+    shell("input", "tap", str((x+right)//2), str((y+bottom)//2))
+    time.sleep(0.6)
+
+
+def foreground(pkg, handle_dialogs=False):
+    for attempt in range(6):
+        current = focus()
+        if f" u0 {pkg}/" in current:
+            try:
+                if shell("pidof", pkg):
+                    return
+            except RuntimeError:
+                pass
+            raise Observation("主进程不可见")
+        action = dialog_action(current)
+        if action:
+            if not handle_dialogs or attempt >= 4:
+                raise Observation(action[2])
+            dismiss(current)
+        elif attempt < 5:
+            time.sleep(0.6)
+    if "com.android.settings/" in current:
+        raise Observation("系统设置")
+    if "documentsui/" in current:
+        raise Observation("文件选择器")
+    raise Observation("目标窗口未获焦点")
+
+
+def crash_reason(pkg):
+    # 只检查本轮本包的崩溃缓冲区，绝不写入原始日志或堆栈。
+    log = adb("logcat", "-b", "crash", "-d", "-v", "brief", timeout=8)
+    for trace in reversed(log.split("FATAL EXCEPTION:")[1:]):
+        if not re.search(r"Process: " + re.escape(pkg) + r"(?::[\w.]+)?, PID: \d+", trace):
+            continue
+        if "androidx.startup.InitializationProvider" in trace and "ClassCastException" in trace:
+            return "AndroidX 初始化类型错误"
+        return "Java 崩溃"
+    if f">>> {pkg} <<<" in log:
+        return "Native 崩溃"
 
 
 def test_one(path, expected, pkg, activity, result):
@@ -191,7 +280,7 @@ def test_one(path, expected, pkg, activity, result):
     component = component[-1].strip() if component else ""
     if not re.fullmatch(re.escape(pkg) + r"/[a-zA-Z0-9_.$]+", component):
         if not activity:
-            raise ValueError("无唯一桌面入口 " + component)
+            raise Observation("未解析桌面入口")
         component = pkg + "/" + activity
     result["component"] = component
     for step in ("首启", "回前台", "二次冷启"):
@@ -203,18 +292,70 @@ def test_one(path, expected, pkg, activity, result):
             shell("am", "force-stop", pkg)
         launch = shell("am", "start", "-W", "-n", "'" + component + "'")
         if not re.search(r"^Status: ok$", launch, re.M):
-            raise ValueError(launch[-500:])
+            raise Observation("启动命令未成功")
         time.sleep(2)
-        foreground(pkg)
+        foreground(pkg, handle_dialogs=True)
         result[step] = launch
         if step == "首启":
             result["step"] = "界面检查"
-            nodes = tree(pkg)
+            for _ in range(2):
+                nodes = tree(pkg)
+                if any(n.get("text") or n.get("content-desc") or n.get("clickable") == "true" for n in nodes):
+                    break
+                foreground(pkg, handle_dialogs=True)
+                time.sleep(1)
+            else:
+                raise Observation("界面树缺少可验证内容")
             result["nodes"] = len(nodes)
-            if not any(n.get("text") or n.get("content-desc") or n.get("clickable") == "true" for n in nodes):
-                raise ValueError("界面树缺乏可验证内容")
             explore(pkg,nodes,result)
     result["step"] = "通过"
+
+
+def clean(pkg):
+    shell("am", "force-stop", pkg)
+    shell("input", "keyevent", "KEYCODE_HOME")
+    time.sleep(0.5)
+    current = focus()
+    if not current or " u0 " not in current or dialog_action(current) or f" u0 {pkg}/" in current:
+        raise RuntimeError("模拟器窗口未恢复")
+
+
+def check_device(api, meta):
+    if int(shell("getprop", "ro.build.version.sdk")) != api:
+        raise RuntimeError("系统版本与指定模拟器不一致")
+    try:
+        page = shell("getconf", "PAGE_SIZE")
+    except RuntimeError:
+        page = "unknown"
+    spec = dict(suite="offline-v3", api=api, abi=shell("getprop", "ro.product.cpu.abi"),
+                fingerprint=shell("getprop", "ro.build.fingerprint"), page=page)
+    if meta.exists() and json.loads(meta.read_text()) != spec:
+        raise RuntimeError("模拟器配置在测试期间发生改变")
+    save(meta, spec)
+
+
+def test_case(row, variant):
+    pkg = row["app"]["package"]
+    sha = row["app"]["file"]["sha256"] if variant == "original" else row[variant]
+    if not PACKAGE.fullmatch(pkg) or not re.fullmatch("[0-9a-f]{64}", sha):
+        raise ValueError("无效的样本标识")
+    path = DATA / "apk" / (sha + ".apk") if variant == "original" else DATA / pkg / (variant + ".apk")
+    result = {"sha256": sha, "step": "校验"}
+    try:
+        test_one(path, sha, pkg, row["activity"], result)
+    except (RuntimeError, OSError, ValueError, KeyError, ET.ParseError, subprocess.SubprocessError) as exc:
+        reason = str(exc) if isinstance(exc, Observation) else "检查异常"
+        if isinstance(exc, subprocess.TimeoutExpired):
+            reason = "命令超时"
+        elif isinstance(exc, RuntimeError):
+            reason = "命令失败"
+        result["reason"] = reason
+        if result.get("component"):
+            try:
+                result["reason"] = crash_reason(pkg) or reason
+            except (RuntimeError, subprocess.TimeoutExpired):
+                pass
+    return pkg, result
 
 
 def smoke(rows, api):
@@ -223,44 +364,29 @@ def smoke(rows, api):
     target = DATA / f"ShellsmithLab{api}"
     target.mkdir()
     usable = [r for r in rows if r.get("protected")]
-    if not usable:
-        return
-    meta = target / "device.json"
     for variant in VARIANTS:
-        log = target / (variant + ".log")
-        # 每组单独创建并回收 AVD，防止上轮文件锁、端口或用户数据影响下一组。
-        avd = f"ShellsmithLab{api}_{variant}"
-        with tempfile.TemporaryDirectory(dir=target) as tmp, emulator(log, Path(tmp), avd, api, variant) as proc:
-            if int(shell("getprop", "ro.build.version.sdk")) != api:
-                raise RuntimeError("系统版本与指定模拟器不一致")
+        cursor = 0
+        restarts = 0
+        while cursor < len(usable):
+            log = target / (variant + ".log")
+            avd = f"ShellsmithLab{api}_{restarts}_{variant}"
             try:
-                page = shell("getconf", "PAGE_SIZE")
-            except RuntimeError:
-                page = "unknown"
-            spec = dict(suite="offline-v2", api=api, abi=shell("getprop", "ro.product.cpu.abi"),
-                        fingerprint=shell("getprop", "ro.build.fingerprint"),
-                        page=page)
-            if meta.exists() and json.loads(meta.read_text()) != spec:
-                raise RuntimeError("模拟器配置在测试期间发生改变")
-            save(meta, spec)
-            for r in usable:
-                if proc.poll() is not None or adb("emu", "avd", "name").splitlines()[0] != avd:
-                    raise RuntimeError("模拟器身份已改变")
-                pkg = r["app"]["package"]
-                if not PACKAGE.fullmatch(pkg):
-                    raise ValueError("无效包名")
-                sha = r["app"]["file"]["sha256"] if variant == "original" else r[variant]
-                if not re.fullmatch("[0-9a-f]{64}", sha):
-                    raise ValueError("无效摘要")
-                path = DATA / "apk" / (sha + ".apk") if variant == "original" else DATA / pkg / (variant + ".apk")
-                result = {"sha256": sha, "step": "校验"}
-                try:
-                    test_one(path, sha, pkg, r["activity"], result)
-                except (RuntimeError, OSError, ValueError, KeyError, ET.ParseError, subprocess.SubprocessError) as e:
-                    if proc.poll() is not None:
-                        raise RuntimeError(f"模拟器已退出，保留 {log}") from e
-                    result["error"] = type(e).__name__
-                if result.get("installed"):
-                    shell("am", "force-stop", pkg)
-                yield pkg, variant, result
-                print(variant, pkg, result["step"], flush=True)
+                with tempfile.TemporaryDirectory(dir=target) as tmp, emulator(log, Path(tmp), avd, api, variant) as proc:
+                    check_device(api, target / "device.json")
+                    while cursor < len(usable):
+                        if proc.poll() is not None or adb("emu", "avd", "name").partition("\n")[0] != avd:
+                            raise RuntimeError("模拟器身份已改变")
+                        pkg, result = test_case(usable[cursor], variant)
+                        if proc.poll() is not None:
+                            raise RuntimeError("模拟器意外退出")
+                        # 消费者先落盘，再清理本应用。重建后从下一条未记录的样本继续。
+                        yield pkg, variant, result
+                        cursor += 1
+                        print(variant, pkg, result["step"], result.get("reason", ""), flush=True)
+                        if result.get("installed"):
+                            clean(pkg)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                if restarts >= 3:
+                    raise RuntimeError(f"{variant} 重建次数已用尽") from exc
+                restarts += 1
+                print(variant, "设备环境异常", type(exc).__name__, "已记录", cursor, "重建", restarts, flush=True)

@@ -20,6 +20,11 @@
       </div>
     </section>
     <div class="provenance"><span id="metadata"></span><div><a id="run" href="https://github.com/kairowan/Shellsmith/actions">查看运行记录 ↗</a><a id="json" download>下载 JSON ↓</a></div></div>
+    <section class="comparison" aria-label="Android 15 结果分析">
+      <h2>Android 15 结果分析</h2>
+      <div id="comparison"></div>
+      <p>有效对照仅含原包、仅重签均通过且加固包有运行结果的应用。点击数字筛选明细。分组差异仍需复测确认。</p>
+    </section>
     <details class="method breakdown">
       <summary>加固包分项统计</summary>
       <div id="breakdown"></div>
@@ -30,7 +35,7 @@
       <div class="switches"><button id="results" aria-pressed="true">测试结果 <span></span></button><button id="catalog" aria-pressed="false">样本清单 <span></span></button></div>
       <div class="filters">
         <label class="query"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="query" type="search" aria-label="搜索应用或包名" placeholder="搜索应用或包名" autocomplete="off"></label>
-        <select id="status" aria-label="按结果筛选"><option value="">全部结果</option><option>通过</option><option>失败</option><option>未完成</option><option>新增失败</option><option>已修复</option></select>
+        <select id="status" aria-label="按结果筛选"><option value="">全部结果</option><option>通过</option><option>失败</option><option>未完成</option><option>构建通过</option><option>构建未通过</option><option>仅加固包异常</option><option>对照组异常</option><option>有效对照通过</option><option>设备缺测</option><option>新增失败</option><option>已修复</option></select>
         <span role="status" id="matches"></span>
       </div>
       <p id="scope"></p>
@@ -38,7 +43,7 @@
       <div id="paging" hidden><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div>
     </section>
     <details class="method"><summary>如何判定应用通过？</summary>
-      <p>每款应用按包名计一次。构建、安装、首次启动、界面检查、回到前台和二次冷启均需通过。有专用脚本的应用还会验证计算、搜索输入或引导翻页。任一计划系统或对照组缺测会标为未完成。原包或仅重签失败时，无法直接归因于加固。</p>
+      <p>每款应用按包名计一次。构建、安装、首次启动、界面检查、回到前台和二次冷启均需通过。有专用脚本的应用还会验证计算、搜索输入或引导翻页。任一计划系统或对照组缺测会标为未完成。新版流程会关闭已识别的旧版应用警告，遇到系统权限申请只选择拒绝。无标准入口、无法验证界面或跳转外部窗口均不计通过。原包或仅重签失败时，无法直接归因于加固。</p>
       <p>全量回归在 Android 15 上测试 1,000 款应用，前 5 款同时在 Android 9 复测。使用 x86_64 模拟器，不覆盖真机、登录和支付。<a href="{{BASE}}docs/process/release/#发布后应用回归">查看测试规则</a></p>
     </details>
   </div>

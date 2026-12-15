@@ -21,6 +21,11 @@ MISSING = "未完成"
 BUILD = {PASS, "下载", "原包验证", "重签", "加固", "产物验证"}
 STEPS = {PASS, "校验", "安装", "查找入口", "首启", "界面检查", "运算", "引导翻页",
          "笔记搜索", "回前台", "二次冷启", "场景断言"}
+REASONS = {"界面树不可读", "界面树缺少可验证内容", "未解析桌面入口", "旧版应用警告",
+           "系统权限请求", "系统设置", "文件选择器", "目标窗口未获焦点", "主进程不可见",
+           "启动命令未成功", "Java 崩溃", "Native 崩溃", "AndroidX 初始化类型错误",
+           "检查异常", "命令超时", "命令失败", "不支持的架构", "无 DEX", "清单命名空间",
+           "清单整数格式", "清单自定义属性", "清单重打包", "构建命令失败"}
 SHA = re.compile("[0-9a-f]{64}")
 TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 
@@ -70,14 +75,17 @@ def run_shard(info, name, apps):
     for app in apps:
         pkg = app["package"]
         result = {"app": app}
+        reasons = {}
         try:
             build.build(app, DATA / pkg, result)
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile):
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
+            if isinstance(exc, build.BuildError):
+                reasons["build"] = str(exc)
             status = result["stage"]
         else:
             status = PASS
             results.append(result)
-        records[pkg] = dict(sha256=app["file"]["sha256"], build=status)
+        records[pkg] = dict(sha256=app["file"]["sha256"], build=status, reasons=reasons)
         checkpoint()
         print(pkg, status, flush=True)
 
@@ -86,6 +94,8 @@ def run_shard(info, name, apps):
         if status == PASS and pkg in SCENARIOS and case.get("business") != SCENARIOS[pkg]:
             status = "场景断言"
         records[pkg][variant] = status
+        if case.get("reason"):
+            records[pkg]["reasons"][variant] = case["reason"]
         checkpoint()
 
 
@@ -101,8 +111,11 @@ def read_part(path, info, name, apps):
         if not isinstance(records, dict):
             raise ValueError()
         for pkg, rec in records.items():
-            if (rec["sha256"] != known[pkg] or rec["build"] not in BUILD
-                    or set(rec) - {"sha256", "build", *VARIANTS}
+            reasons = rec.get("reasons", {})
+            if (not isinstance(reasons, dict) or set(reasons) - {"build", *VARIANTS}
+                    or any(v not in REASONS or k not in rec or rec[k] == PASS for k, v in reasons.items())
+                    or rec["sha256"] != known[pkg] or rec["build"] not in BUILD
+                    or set(rec) - {"sha256", "build", "reasons", *VARIANTS}
                     or any(rec[v] not in STEPS for v in VARIANTS if v in rec)):
                 raise ValueError()
         return records
@@ -113,6 +126,7 @@ def read_part(path, info, name, apps):
 
 def summarize(info, apps, folder, healthy=True):
     checks = {r["package"]: {} for r in apps}
+    diagnostics = {pkg: {} for pkg in checks}
     for name, group in shards(apps).items():
         records = read_part(folder / f"{name}.json", info, name, group)
         for r in group:
@@ -120,16 +134,25 @@ def summarize(info, apps, folder, healthy=True):
             rec = records.get(pkg, {})
             build = rec.get("build", MISSING)
             steps = {v: rec.get(v, MISSING) if build == PASS else "未执行" for v in VARIANTS}
-            checks[pkg][name.split("-")[0]] = dict(build=build, **steps)
+            api = name.split("-")[0]
+            checks[pkg][api] = dict(build=build, **steps)
+            if rec.get("reasons"):
+                diagnostics[pkg][api] = rec["reasons"]
     rows = []
     for r in apps:
         pkg = r["package"]
         values = [s for record in checks[pkg].values() for s in record.values()]
         status = MISSING if MISSING in values else PASS if all(s == PASS for s in values) else "失败"
         rows.append(dict(package=pkg, versionCode=r["version"], sha256=r["file"]["sha256"],
-                         scenario=SCENARIOS.get(pkg, "仅通用检查"), checks=checks[pkg], status=status))
+                         scenario=SCENARIOS.get(pkg, "仅通用检查"), checks=checks[pkg], status=status,
+                         diagnostics=diagnostics[pkg]))
     totals = {s: sum(row["status"] == s for row in rows) for s in (PASS, "失败", MISSING)}
+    built = sum(c["35"]["build"] == PASS for c in checks.values())
+    controls = [c["35"]["protected"] for c in checks.values()
+                if c["35"]["original"] == c["35"]["baseline"] == PASS
+                and c["35"]["protected"] not in (MISSING, "未执行")]
     return dict(**info, infrastructure_ok=healthy, totals=totals, results=rows,
+                suite="offline-v3", api35=dict(built=built, compared=len(controls), passed=controls.count(PASS)),
                 all_passed=healthy and totals[PASS] == len(apps) == info["count"])
 
 
@@ -141,12 +164,18 @@ def render(report, folder):
     summary = "　".join(f"{status} {n}" for status, n in report["totals"].items())
     if not report["infrastructure_ok"]:
         summary += "　工作流异常，请检查分片及发布包"
+    metrics = report["api35"]
+    summary += (f"　API 35 构建通过 {metrics['built']}/{report['count']}"
+                f"　有效对照通过 {metrics['passed']}/{metrics['compared']}")
     meta = f"发布提交 {report['commit']}　Linux CLI 包 SHA-256 {report['archive_sha256'] or '不可用'}"
     body = []
     for row in sorted(report["results"], key=lambda r: r["status"] == PASS):
         for api, rec in row["checks"].items():
+            reasons = row["diagnostics"].get(api, {})
+            labels = {"build": "构建", "original": "原包", "baseline": "仅重签", "protected": "加固包"}
+            detail = "，".join(labels[k] + " " + v for k, v in reasons.items())
             fields = [row["status"], row["package"], row["versionCode"], api, rec["build"],
-                      *(rec[v] for v in VARIANTS), row["scenario"]]
+                      *(rec[v] for v in VARIANTS), row["scenario"], detail]
             cells = "".join(f"<td>{html.escape(str(x))}</td>" for x in fields)
             body.append(f'<tr class="{"pass" if row["status"] == PASS else "fail"}">{cells}</tr>')
     page = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
@@ -158,10 +187,10 @@ th{{position:sticky;top:0;background:#17314b;color:white}}.fail{{background:#fff
 .fail td:first-child{{color:#a72217}}.pass td:first-child{{color:#096645}}
 small{{overflow-wrap:anywhere}}input:checked~table .pass{{display:none}}
 </style><h1>{title}</h1><h2>{summary}</h2><small>{meta}</small>
-<p>按包名计数，所有计划系统和对照组都通过才算通过。表中列出失败所在步骤。场景列为计划用例。</p>
+<p>按包名计数，所有计划系统和对照组都通过才算通过。表中列出失败所在步骤。场景列为计划用例。有效对照仅统计 API 35 原包和仅重签均通过且有加固运行结果的应用。</p>
 <p>每组检查安装、首启、可见界面、指定场景、回前台和二次冷启。原包或仅重签失败时，不能直接判定加固引入了问题。</p>
 <input id="filter" type="checkbox"><label for="filter">只看失败和未完成</label>
-<table><thead><tr><th>应用结论<th>包名<th>versionCode<th>API<th>构建<th>原包<th>仅重签<th>加固包<th>场景
+<table><thead><tr><th>应用结论<th>包名<th>versionCode<th>API<th>构建<th>原包<th>仅重签<th>加固包<th>场景<th>诊断
 </thead><tbody>{''.join(body)}</tbody></table></html>"""
     (folder / f"Shellsmith-lab-{tag}.html").write_text(page)
     (folder / f"Shellsmith-lab-{tag}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))

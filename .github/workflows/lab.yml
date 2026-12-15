@@ -8,6 +8,11 @@ on:
         description: 已发布的版本标签，例如 v1.12.1
         required: true
         type: string
+      publish:
+        description: 仅从 main 复测时向原版本追加报告并刷新官网
+        required: false
+        default: false
+        type: boolean
   pull_request:
     paths:
       - lab/**
@@ -38,9 +43,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE: ${{ github.event.workflow_run.head_sha }}
           TAG: ${{ inputs.tag }}
+          REQUESTED: ${{ inputs.publish }}
         run: |
           set -euo pipefail
           export COUNT=1000
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$REQUESTED" == true ]]; then
+            test "$GITHUB_REF" = refs/heads/main
+          fi
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             COUNT=1
             TAG=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)
@@ -174,7 +183,8 @@ jobs:
   publish:
     needs: [plan, report]
     if: >-
-      always() && github.event_name == 'workflow_run' && github.ref == 'refs/heads/main' &&
+      always() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.publish)) &&
       needs.report.result == 'success'
     permissions:
       contents: write
@@ -209,8 +219,9 @@ jobs:
           PASSED: ${{ needs.report.outputs.passed }}
           REPORT: ${{ needs.report.result }}
           PUBLISHED: ${{ needs.publish.result }}
+          REQUESTED: ${{ inputs.publish }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run || "$REQUESTED" == true ]]; then
             test "$PUBLISHED" = success
           fi
           test "$REPORT" = success

@@ -19,6 +19,14 @@ const picker = byId('version');
 const filter = byId('status');
 let index, current, rows, previous, catalog = false, page = 0, request = 0;
 
+function category(row) {
+  const c = row.checks[35];
+  if (Object.values(c).includes('未完成')) return '设备缺测';
+  if (c.build !== '通过') return '构建未通过';
+  if (c.original !== '通过' || c.baseline !== '通过') return '对照组异常';
+  return c.protected === '通过' ? '有效对照通过' : '仅加固包异常';
+}
+
 function overview() {
   const { trial, totals, all_passed, count, infrastructure_ok, tag, date, id, file, commit } = current;
   const result = !infrastructure_ok ? '运行异常' : all_passed ? '通过' : '未全部通过';
@@ -51,6 +59,24 @@ function overview() {
     const item = element('div');
     const rate = total ? (100 * passed / total).toFixed(1) + '%' : '无用例';
     item.append(element('span', label), element('strong', rate), element('small', passed + ' / ' + total));
+    return item;
+  }));
+  const { built, passed, compared } = current.api35;
+  const fraction = (n, d) => d ? (100 * n / d).toFixed(1) + '% · ' + n + ' / ' + d : '无有效对照';
+  const stats = [
+    ['构建通过率', fraction(built, count), '构建通过'],
+    ['有效对照通过率', fraction(passed, compared), '有效对照通过'],
+    ...['仅加固包异常', '对照组异常', '设备缺测'].map(key => [key, rows.filter(r => category(r) === key).length + ' 款', key]),
+  ];
+  byId('comparison').replaceChildren(...stats.map(([name, value, key]) => {
+    const item = element('button');
+    item.append(element('span', name), element('strong', value));
+    item.onclick = () => {
+      switchList(false);
+      filter.value = key;
+      list();
+      filter.focus();
+    };
     return item;
   }));
   byId('metadata').textContent = tag + '　' + date + '　' + commit.slice(0, 7);
@@ -96,6 +122,12 @@ function application(row) {
       line.append(item);
     }
     detail.append(line);
+    const reasons = row.diagnostics?.[api];
+    if (reasons) {
+      const labels = [['build', '构建'], ...groups].filter(([key]) => reasons[key])
+        .map(([key, name]) => name + ' · ' + reasons[key]);
+      if (labels.length) detail.append(element('p', labels.join('　'), 'diagnostics'));
+    }
   }
   block.append(detail, element('p', '测试场景　' + row.scenario));
   return block;
@@ -104,8 +136,9 @@ function application(row) {
 function list() {
   const query = byId('query').value.trim().toLowerCase();
   const matches = (catalog ? index.samples : rows).filter(row =>
-    (catalog || !filter.value || row.status === filter.value || row.change === filter.value) &&
-    (row.package + ' ' + (names[row.package] || '')).toLowerCase().includes(query));
+    (catalog || !filter.value || row.status === filter.value || row.change === filter.value || category(row) === filter.value ||
+      (filter.value === '构建通过' && row.checks[35].build === '通过')) &&
+    (row.package + ' ' + (names[row.package] || '') + ' ' + Object.values(row.diagnostics || {}).flatMap(Object.values).join(' ')).toLowerCase().includes(query));
   const start = page * pageSize;
   byId('matches').textContent = '共 ' + matches.length.toLocaleString() + ' 款';
   byId('rows').replaceChildren(...matches.slice(start, start + pageSize).map(application));
@@ -121,7 +154,7 @@ function switchList(showCatalog) {
   for (const id of ['results', 'catalog']) byId(id).setAttribute('aria-pressed', (id === 'catalog') === catalog);
   filter.hidden = catalog;
   filter.value = '';
-  for (const option of [...filter.options].slice(4)) option.hidden = !previous;
+  for (const option of [...filter.options].slice(-2)) option.hidden = !previous;
   byId('scope').textContent = catalog ? '当前固定的 F-Droid 样本，入选清单不代表已通过测试。' :
     previous ? '与 ' + previous.tag + ' 对比，仅统计原包摘要和测试范围一致的应用。' : '';
   byId('scope').hidden = !byId('scope').textContent;

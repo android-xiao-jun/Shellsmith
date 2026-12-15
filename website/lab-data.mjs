@@ -55,6 +55,17 @@ export function stages(rows) {
   ];
 }
 
+export function comparison(rows) {
+  const main = rows.map(row => row.checks[35]);
+  const comparable = main.filter(c => c.build === '通过' && c.original === '通过' &&
+    c.baseline === '通过' && !['未执行', '未完成'].includes(c.protected));
+  return {
+    built: main.filter(c => c.build === '通过').length,
+    compared: comparable.length,
+    passed: comparable.filter(c => c.protected === '通过').length,
+  };
+}
+
 export function latestAsset(release) {
   const tag = release.tag_name;
   if (release.draft || !/^v\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(tag)) return;
@@ -88,7 +99,7 @@ export async function buildLab(output, version) {
     const { results, ...summary } = report;
     const file = 'run-' + id + '.json';
     await writeFile(path.join(output, file), JSON.stringify(report));
-    runs.push({ ...summary, id, file, date, trial, stages: stages(results) });
+    runs.push({ ...summary, id, file, date, trial, stages: stages(results), api35: comparison(results) });
   }
   // 仅构建时访问 GitHub。浏览器按所选版本加载本站静态文件。
   const recent = releases.filter(r => !r.draft).sort((a, b) => b.published_at.localeCompare(a.published_at));

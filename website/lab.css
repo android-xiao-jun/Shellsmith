@@ -111,3 +111,11 @@
 .lab #breakdown div { display:grid;gap:3px;color:var(--muted) }
 .lab #breakdown strong { font-size:21px;color:var(--brand-deep) }
 .lab .breakdown p { font-size:13px;max-width:none }
+
+.lab .comparison { margin:24px 0 12px }
+.lab #comparison { display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin:12px 0 }
+.lab #comparison button { display:grid;gap:6px;text-align:left;border:1px solid var(--line);background:var(--surface);padding:14px;border-radius:14px;color:var(--muted);cursor:pointer;font:inherit;font-size:14px }
+.lab #comparison button:hover { border-color:var(--brand) }
+.lab #comparison strong { color:var(--ink);font-size:16px }
+.lab .comparison p,.lab .diagnostics { font-size:13px;max-width:none }
+.lab .diagnostics { padding:0 0 12px;overflow-wrap:anywhere }

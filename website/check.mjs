@@ -62,7 +62,7 @@ for (const entry of search) {
 }
 console.log('网站检查通过：Markdown 渲染、危险 HTML、重复标题、全部文档导航、' + pages.length + ' 个页面、' + links + ' 个站内链接与 ' + search.length + ' 个搜索段落。');
 
-const { latestAsset, validate, stages } = await import('./lab-data.mjs');
+const { latestAsset, validate, stages, comparison } = await import('./lab-data.mjs');
 const labDir = path.join(output, 'lab');
 const labIndex = JSON.parse(await readFile(path.join(labDir, 'index.json'), 'utf8'));
 assert.equal(labIndex.samples.length, 1000);
@@ -76,6 +76,13 @@ assert.equal(stages(report.results)[3].passed, 2);
 const failed = structuredClone(report.results);
 failed[0].checks[35].protected = '首启';
 assert.deepEqual(stages(failed).map(x => x.passed), [2, 2, 1, 1]);
+assert.deepEqual(comparison(failed), { built: 1, compared: 1, passed: 0 });
+const incomplete = structuredClone(failed);
+incomplete[0].checks[35].protected = '未完成';
+assert.equal(comparison(incomplete).compared, 0);
+incomplete[0].checks[35].original = '首启';
+incomplete[0].checks[35].protected = '通过';
+assert.equal(comparison(incomplete).compared, 0);
 failed[0].checks[28].protected = '未完成';
 assert.deepEqual(stages(failed).map(x => x.passed), [2, 1, 0, 0]);
 const assets = ['1-1.json', '1-2.json', '2-1.html', 'untested.json'].map((name, id) =>

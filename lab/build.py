@@ -22,10 +22,27 @@ KEY = DATA / "lab.p12"
 PASS = DATA / "lab.pass"
 
 
+class BuildError(RuntimeError):
+    """只将固定分类传给分片，不带命令参数或应用输出。"""
+
+
+def build_reason(output):
+    for marker, reason in (("不受支持的 ABI", "不支持的架构"), ("未找到DEX", "无 DEX"),
+                           ("unbound prefix", "清单命名空间"),
+                           ("incompatible with attribute version", "清单整数格式"),
+                           ("attribute once", "清单自定义属性"),
+                           ("failed processing manifest", "清单重打包")):
+        if marker in output:
+            return reason
+    return "构建命令失败"
+
+
 def run(*args, timeout=90, env=None):
     p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                        errors="replace", timeout=timeout, env=env, cwd=ROOT)
     if p.returncode:
+        if args[0] == CLI:
+            raise BuildError(build_reason(p.stdout + p.stderr))
         raise RuntimeError(f"{Path(args[0]).name} 退出码 {p.returncode}")
     return p.stdout
 

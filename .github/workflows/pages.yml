@@ -24,7 +24,7 @@ on:
     types: [published]
   # 报告在 CLI 发布任务结束前上传，失败的回归也要展示。
   workflow_run:
-    workflows: ["CLI and MCP Release Bundles"]
+    workflows: ["CLI and MCP Release Bundles", "Shellsmith Lab"]
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -38,7 +38,7 @@ concurrency:
 
 jobs:
   build:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'workflow_run'
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'workflow_run' || (github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.name == 'Shellsmith Lab')
     name: 生成并检查网站
     runs-on: ubuntu-24.04
     steps:
