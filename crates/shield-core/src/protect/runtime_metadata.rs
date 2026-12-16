@@ -159,7 +159,16 @@ impl RuntimeMetadata {
             anyhow::bail!("不支持的 DEX 缓存协议: {cache_schema}");
         }
         let stub_component_factory = match (runtime_protocol, memory_dex) {
-            (STANDARD_RUNTIME_PROTOCOL, false) => None,
+            // 标准资源只接受文件路径专用入口，不能误用旧的内存模式工厂。
+            (STANDARD_RUNTIME_PROTOCOL, false) => match document.get("file_component_factory") {
+                None => None,
+                Some(value) => Some(
+                    value
+                        .as_str()
+                        .context("file_component_factory 必须是类名")?
+                        .to_owned(),
+                ),
+            },
             (MEMORY_RUNTIME_PROTOCOL, true) | (NATIVE_MEMORY_RUNTIME_PROTOCOL, true) => {
                 anyhow::ensure!(
                     runtime_protocol != NATIVE_MEMORY_RUNTIME_PROTOCOL || native_so_memory,
@@ -186,8 +195,8 @@ impl RuntimeMetadata {
             anyhow::bail!("metadata.json 的 stub_application 不是有效类名");
         }
         if let Some(factory) = stub_component_factory.as_deref() {
-            if !is_java_class_name(factory) {
-                anyhow::bail!("metadata.json 的 stub_component_factory 不是有效类名");
+            if !is_java_class_name(factory) || factory == stub_application {
+                anyhow::bail!("metadata.json 的组件工厂不是有效的独立类名");
             }
         }
         Ok(Self {
@@ -349,6 +358,31 @@ mod tests {
         assert!(!metadata.native_so_functions);
         assert_eq!(metadata.native_so_format, None);
         assert!(metadata.stub_component_factory.is_none());
+    }
+
+    #[test]
+    fn 标准资源只选择专用组件工厂并拒绝无效入口() {
+        let mut json: serde_json::Value = serde_json::from_str(METADATA).unwrap();
+        json["stub_component_factory"] = "msk.Memory".into();
+        let parse = |v: &serde_json::Value| RuntimeMetadata::parse(&v.to_string());
+        assert!(parse(&json).unwrap().stub_component_factory.is_none());
+        json["file_component_factory"] = "msk.Standard".into();
+        let metadata = parse(&json).unwrap();
+        assert_eq!(
+            metadata.stub_component_factory.as_deref(),
+            Some("msk.Standard")
+        );
+        assert!(!metadata.memory_dex);
+        for bad in [
+            "".into(),
+            "bad factory".into(),
+            "msk.d".into(),
+            false.into(),
+            serde_json::Value::Null,
+        ] {
+            json["file_component_factory"] = bad;
+            assert!(parse(&json).is_err());
+        }
     }
 
     #[test]

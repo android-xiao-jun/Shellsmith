@@ -1,5 +1,7 @@
 package dev.mocika.shield.smoke;
 
+import android.app.Application;
+import android.content.Context;
 import android.content.ContentProvider;
 import android.content.ContentValues;
 import android.database.Cursor;
@@ -9,6 +11,11 @@ import android.util.Log;
 public final class SmokeProvider extends ContentProvider {
     @Override
     public boolean onCreate() {
+        // 模拟 AndroidX Startup 在 Application.onCreate 前再次获取应用上下文。
+        Context app = getContext().getApplicationContext();
+        if (!(app instanceof Application) || app.getApplicationContext() != app) {
+            throw new IllegalStateException("Provider 初始化期间的应用上下文不一致");
+        }
         Log.i("MocikaSmoke", "MOCIKA_SMOKE_PROVIDER_OK");
         return true;
     }

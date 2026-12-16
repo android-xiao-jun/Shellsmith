@@ -767,6 +767,60 @@ fn check_keystore(server: &Arc<Server>, args: Value) -> Result<ToolResult> {
     Ok(ToolResult::ok(server.run_sync(&cli_args, &env)?))
 }
 
+// 自动签名通过两个独立的 CLI 命令执行，第二步看不到第一步的输入。
+fn validate_signed_outputs(
+    server: &Server,
+    request: &ProtectApkInput,
+    source: &Path,
+    output: &Path,
+    sign: &SignInput,
+) -> Result<()> {
+    let mut inputs = Vec::new();
+    if output != source {
+        inputs.push(source.to_owned());
+        inputs.push(PathBuf::from(report_path(source)));
+        inputs.push(PathBuf::from(format!("{}.idsig", source.display())));
+    }
+    for path in [
+        request.apktool.as_deref(),
+        request.resources.as_deref(),
+        request.apksigner.as_deref(),
+        request.xop_pvm2_packer.as_deref(),
+        request.pvm2_required_methods.as_deref(),
+        request.native_vmp_evidence.as_deref(),
+        request.protected_resource_manifest.as_deref(),
+        request
+            .runtime_ui
+            .as_ref()
+            .and_then(|ui| ui.ui_packer.as_deref()),
+        sign.keystore.as_deref(),
+        sign.apksigner.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|value| !value.is_empty())
+    {
+        inputs.push(server.resolve_input(path, "自动签名任务输入")?);
+    }
+    for path in [
+        output.to_owned(),
+        PathBuf::from(report_path(output)),
+        PathBuf::from(format!("{}.idsig", output.display())),
+    ] {
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+            Ok(meta) => anyhow::ensure!(meta.is_file(), "签名输出必须是普通文件"),
+        }
+        for input in &inputs {
+            if input.try_exists()? && same_file::is_same_file(input, &path)? {
+                anyhow::bail!("自动签名输出或附件与输入文件冲突，请更换输出路径");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn protect_apk(
     server: &Arc<Server>,
     args: Value,
@@ -785,6 +839,7 @@ fn protect_apk(
         }
     }
     let runtime_cert_sha256 = if let Some(sign) = input.sign.as_ref() {
+        validate_signed_outputs(server, &input, &source, &final_output, sign)?;
         Some(ensure_sign_certificate_binding(
             server,
             &source,

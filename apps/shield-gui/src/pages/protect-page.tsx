@@ -1,12 +1,12 @@
 import { byosRequirements, defaultRuntimeUi } from "@/lib/tauri";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Clipboard, FolderOpen, RotateCcw, Square } from "lucide-react";
+import { Clipboard, FolderOpen, RotateCcw } from "lucide-react";
 import { AppButton, DropZone, SelectedApkCard, StatusMessage, TextInput } from "@/components/app/common";
 import { ByosSettings } from "@/components/app/byos-settings";
 import { ProtectConfigurationPanel } from "@/components/app/protect-configuration-panel";
 import { ApplicationSharingCheckbox } from "@/components/app/application-sharing-checkbox";
 import { PreflightSummary } from "@/components/app/preflight-summary";
-import { ProtectProgressPanel } from "@/components/app/protect-progress-panel";
+import { CancelProtectButton, ProtectProgressPanel } from "@/components/app/protect-progress-panel";
 import { useClipboard } from "@/hooks/use-clipboard";
 import { useProtectWorkflow } from "@/hooks/use-protect-workflow";
 import { basename } from "@/lib/path";
@@ -215,10 +215,13 @@ export function ProtectPage({
         <div className="mx-auto w-full max-w-6xl">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="min-w-0"><h1 className="text-[28px] font-semibold">{t(locale, "protectTitle")}</h1><p className="mt-1 truncate text-sm text-muted-foreground">{basename(workflow.input)}</p></div>
-            {workflow.state === "running" ? (
-              <AppButton className="min-w-[136px]" variant="danger" onClick={workflow.cancel}><Square className="h-4 w-4" />{t(locale, "cancel")}</AppButton>
-            ) : (workflow.state === "done" || workflow.state === "failed") && (
-              <AppButton className="min-w-[136px]" variant="secondary" onClick={workflow.resetSelection}><RotateCcw className="h-4 w-4" />{t(locale, "protectAnother")}</AppButton>
+            {workflow.state === "running" && workflow.taskId ? (
+              <CancelProtectButton locale={locale} taskId={workflow.taskId} />
+            ) : (workflow.state === "done" || workflow.state === "failed" || workflow.state === "cancelled") && (
+              <div className="flex gap-2">
+                {workflow.state !== "done" && <AppButton onClick={workflow.retry}>{t(locale, "retryProtect")}</AppButton>}
+                <AppButton variant="secondary" onClick={workflow.resetSelection}><RotateCcw className="h-4 w-4" />{t(locale, "protectAnother")}</AppButton>
+              </div>
             )}
           </div>
 

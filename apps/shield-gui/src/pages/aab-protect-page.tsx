@@ -2,9 +2,9 @@ import { RuntimeUiSettings } from "@/components/app/runtime-ui-settings";
 import { defaultRuntimeUi } from "@/lib/tauri";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Clipboard, FolderOpen, RotateCcw, Square } from "lucide-react";
+import { Clipboard, FolderOpen, RotateCcw } from "lucide-react";
 import { AppButton, DropZone, SelectedApkCard, SelectInput, StatusMessage, TextInput } from "@/components/app/common";
-import { ProtectProgressPanel } from "@/components/app/protect-progress-panel";
+import { CancelProtectButton, ProtectProgressPanel } from "@/components/app/protect-progress-panel";
 import { useClipboard } from "@/hooks/use-clipboard";
 import { buildPvm2FailureDiagnostic } from "@/lib/protect-diagnostic";
 import { notifyError, notifySuccess } from "@/lib/notify";
@@ -31,7 +31,7 @@ import {
   type TaskSnapshot,
 } from "@/lib/tauri";
 
-type AabState = "idle" | "prechecking" | "running" | "done" | "failed";
+type AabState = "idle" | "prechecking" | "confirming" | "running" | "done" | "failed" | "cancelled";
 
 export function AabProtectPage({
   active,
@@ -116,13 +116,26 @@ export function AabProtectPage({
   const runtimeCertValid = allowUploadCertBinding || /^[0-9a-fA-F:]{64,95}$/.test(runtimeCertSha256.trim());
   const toolsReady = Boolean(buildInfo?.bundletool_bundled && buildInfo?.aapt2_bundled && buildInfo?.xop_pvm2_packer_bundled);
   const multiModule = (inspection?.modules.length ?? 0) > 1;
-  const locked = state === "running" || state === "prechecking";
+  const locked = state === "confirming" || state === "running" || state === "prechecking";
   const startDisabled = locked || !runtimeInfoLoaded || !toolsReady || !inspection || !certificate
     || Boolean(filenameError) || !runtimeCertValid || !prefixValid
     || (Boolean(resourceManifest.trim()) && !resourceByosProfiles.some((item) => item.id === resourceByosId))
     || (profile === "strict" && prefixes.length === 0 && !pvm2RequiredMethods.trim()) || (multiModule && profile !== "strict");
 
-  const runPreflight = useCallback(async (path: string) => {
+  const clearOptions = useCallback(() => {
+    setRuntimeCertSha256("");
+    setAllowUploadCertBinding(true);
+    setPlayDeliveryAdapter(false);
+    setGenerateApks(true);
+    setRuntimeUi(defaultRuntimeUi);
+    setProfile("strict");
+    setNativeVmpEvidence("");
+    setNativeSoForceInclude("");
+    setResourceManifest("");
+    setResourceByosId("");
+  }, []);
+
+  const runPreflight = useCallback(async (path: string, previousId?: string | null) => {
     const sequence = ++checkSequence.current;
     setState("prechecking");
     setInspection(null);
@@ -131,6 +144,7 @@ export function AabProtectPage({
     try {
       const result = await api.checkAab(path);
       if (sequence !== checkSequence.current) return;
+      if (!previousId || previousId !== result.application_id) clearOptions();
       setInspection(result);
       if (result.application_id) {
         setPrefixesText(`L${result.application_id.replace(/\./g, "/")}/`);
@@ -144,7 +158,7 @@ export function AabProtectPage({
       setState("failed");
       notifyError(message);
     }
-  }, []);
+  }, [clearOptions]);
 
   const handleSelected = useCallback((path: string) => {
     if (locked) return;
@@ -154,6 +168,8 @@ export function AabProtectPage({
       notifyError(message);
       return;
     }
+    taskId.current = null;
+    if (input !== path) clearOptions();
     setInput(path);
     setOutputDirectory(dirname(path));
     setOutputFilename(protectedAabFilename(path));
@@ -168,8 +184,8 @@ export function AabProtectPage({
     setCurrentDetail("");
     setStartedAt(null);
     setFinishedAt(null);
-    void runPreflight(path);
-  }, [locale, locked, runPreflight]);
+    void runPreflight(path, inspection?.application_id);
+  }, [clearOptions, input, inspection, locale, locked, runPreflight]);
 
   const browse = useCallback(async () => {
     const path = await openFileDialog("AAB", ["aab"]);
@@ -198,10 +214,7 @@ export function AabProtectPage({
       setCurrentDetail(task.logs.at(-1)?.message ?? "");
       setStartedAt(task.started_at_ms);
       setFinishedAt(task.finished_at_ms ?? null);
-      if (task.status === "failed" || task.status === "cancelled") {
-        setError(task.error ?? t(locale, "failed"));
-        setState("failed");
-      }
+      // 终态以命令返回值为准。
     });
     return () => { void unlisten.then((fn) => fn()); };
   }, [locale]);
@@ -213,8 +226,19 @@ export function AabProtectPage({
 
   async function start() {
     if (startDisabled || !certificate || !inspection) return;
-    if (await api.checkFileExists(output) && !window.confirm(t(locale, "confirmOverwriteOutput"))) return;
-    if (apksOutput && await api.checkFileExists(apksOutput) && !window.confirm(t(locale, "confirmOverwriteOutput"))) return;
+    setState("confirming");
+    try {
+      for (const path of [output, apksOutput]) {
+        if (path && await api.checkFileExists(path) && !window.confirm(t(locale, "confirmOverwriteOutput"))) {
+          setState("idle");
+          return;
+        }
+      }
+    } catch (cause) {
+      setState("idle");
+      notifyError(String(cause));
+      return;
+    }
     taskId.current = crypto.randomUUID();
     setState("running");
     setError("");
@@ -224,7 +248,7 @@ export function AabProtectPage({
     setStartedAt(Date.now());
     setFinishedAt(null);
     try {
-      await api.protectAab({
+      const status = await api.protectAab({
         taskId: taskId.current,
         input,
         output,
@@ -246,6 +270,10 @@ export function AabProtectPage({
         byosProfileId: resourceManifest.trim() ? resourceByosId || null : null,
       });
       setFinishedAt(Date.now());
+      if (status === "cancelled") {
+        setState("cancelled");
+        return;
+      }
       setState("done");
       notifySuccess(t(locale, "aabProtectCompleted"));
     } catch (cause) {
@@ -258,6 +286,7 @@ export function AabProtectPage({
   }
 
   function reset() {
+    clearOptions();
     checkSequence.current += 1;
     taskId.current = null;
     setInput("");
@@ -300,9 +329,9 @@ export function AabProtectPage({
         <div className="mx-auto w-full max-w-6xl">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div><h1 className="text-[28px] font-semibold">{t(locale, "aabProtectTitle")}</h1><p className="mt-1 text-sm text-muted-foreground">{inspection?.application_id ?? input}</p></div>
-            {state === "running" ? (
-              <AppButton variant="danger" onClick={() => void api.cancelProtect()}><Square className="h-4 w-4" />{t(locale, "cancel")}</AppButton>
-            ) : (state === "done" || state === "failed") && (
+            {state === "running" && taskId.current ? (
+              <CancelProtectButton locale={locale} taskId={taskId.current} />
+            ) : (state === "done" || state === "failed" || state === "cancelled") && (
               <AppButton variant="secondary" onClick={reset}><RotateCcw className="h-4 w-4" />{t(locale, "protectAnother")}</AppButton>
             )}
           </div>
@@ -332,6 +361,7 @@ export function AabProtectPage({
                   <div className="mt-3 text-xs text-muted-foreground">{inspection.modules.join(" · ")}</div>
                 </div>
               )}
+              {state === "cancelled" && <StatusMessage kind="info">{t(locale, "cancelled")}{currentStep === "BuildApks" && (locale === "zh" ? "，已保留生成的 AAB。" : ". The completed AAB was kept.")}</StatusMessage>}
               {state === "done" && <StatusMessage kind="success" action={<AppButton size="sm" variant="secondary" onClick={() => void api.showInFolder(output)}><FolderOpen className="h-4 w-4" />{t(locale, "showInFolder")}</AppButton>}>{t(locale, "aabProtectCompleted")}</StatusMessage>}
               {error && <StatusMessage kind="error" action={pvm2Failure && <AppButton size="sm" variant="secondary" onClick={() => void copy(buildPvm2FailureDiagnostic(pvm2Failure, locale))}><Clipboard className="h-4 w-4" />{t(locale, "copyDiagnosticSummary")}</AppButton>}><b>{t(locale, "errorDetail")}：</b>{error}</StatusMessage>}
             </div>

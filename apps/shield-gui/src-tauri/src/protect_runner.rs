@@ -8,17 +8,12 @@ use crate::signing::execute_sign_apk;
 use crate::task_manager::TaskManager;
 use shield_core::diagnostic::{Diagnostic, FailureCode};
 use shield_core::{
-    extract_keystore_cert_fingerprint, protect_apk as shield_protect_apk, AiResistance,
+    extract_keystore_cert_fingerprint, protect_apk_for_output as shield_protect_apk, AiResistance,
     EnvironmentPolicy, ProgressEvent, ProtectOptions, ProtectionProfile, ShieldError,
 };
 use std::path::PathBuf;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
-};
+use std::sync::{atomic::Ordering, Arc, Mutex};
 use tauri::Manager;
-
-pub(crate) struct CancelHandle(pub Arc<AtomicBool>);
 
 #[derive(Clone, Copy, Default, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,10 +110,9 @@ pub(crate) struct ProtectExecution {
 pub(crate) async fn execute_protect_apk(
     window: tauri::Window,
     request: ProtectExecution,
-    cancel_handle: tauri::State<'_, CancelHandle>,
     task_manager: TaskManager,
 ) -> Result<(), ExecutionFailure> {
-    cancel_handle.inner().0.store(false, Ordering::SeqCst);
+    let cancel = task_manager.protection_cancel(&request.task_id)?;
 
     let app = window.app_handle().clone();
 
@@ -171,7 +165,6 @@ pub(crate) async fn execute_protect_apk(
         find_xop_pvm2_packer_path(&app),
     );
 
-    let cancel = Arc::clone(&cancel_handle.inner().0);
     let emit_error = Arc::new(Mutex::new(None::<String>));
     let emit_error_for_task = Arc::clone(&emit_error);
     let progress_window = window.clone();
@@ -274,7 +267,7 @@ pub(crate) async fn execute_protect_apk(
 
         app.state::<crate::application_sharing::SharingState>()
             .verify_input(&progress_task_id);
-        shield_protect_apk(
+        let pending_key = shield_protect_apk(
             &opts,
             move |event: ProgressEvent| {
                 if let Err(err) = protect_manager.progress(
@@ -292,6 +285,7 @@ pub(crate) async fn execute_protect_apk(
                 }
             },
             cancel_for_protect,
+            auto_sign.then(|| std::path::Path::new(&final_output)),
         )
         .map_err(|mut error| {
             // 中间目录会随任务结束销毁；先把 PVM2 逐方法报告保留到最终输出目录。
@@ -325,7 +319,10 @@ pub(crate) async fn execute_protect_apk(
                 Some(final_output.clone()),
                 None,
                 certificate,
-                Some(cancel.as_ref()),
+                Some(crate::signing::AutoSign {
+                    cancel: &cancel,
+                    pending_key,
+                }),
                 |step, message| {
                     task_manager.progress(&progress_window, &progress_task_id, step, message)
                 },
@@ -348,11 +345,11 @@ pub(crate) async fn execute_protect_apk(
         .map_err(|_| "发送进度事件失败：状态锁已损坏".to_string())?
         .clone();
 
-    if let Some(msg) = progress_emit_error {
-        return Err(msg.into());
+    // 仅解释进度回调触发的取消。提交或恢复的原始错误优先，成功也不能改判。
+    match (task_result, progress_emit_error) {
+        (Err(error), Some(message)) if error.cancelled => Err(message.into()),
+        (result, _) => result,
     }
-
-    task_result
 }
 
 #[cfg(test)]

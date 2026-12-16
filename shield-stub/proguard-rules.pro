@@ -50,9 +50,10 @@
     public android.content.Context getApplicationContext();
 }
 
-# AppComponentFactory 由系统按 Manifest 类名创建，类名写入候选资源元数据。
+# AppComponentFactory 由系统按 Manifest 类名创建，类名写入对应的资源元数据。
 # 所有框架回调必须整体保留，避免 R8 无法感知的系统调用被裁剪。
 -keep,allowobfuscation class dev.mocika.shield.loader.StubComponentFactory { *; }
+-keep,allowobfuscation class dev.mocika.shield.loader.StandardComponentFactory { *; }
 
 # 桥内包含旧系统不存在的 AppComponentFactory 引用，禁止 R8 内联回 StubApp。
 -keep,allowobfuscation class dev.mocika.shield.loader.MemoryRuntimeBridge { *; }

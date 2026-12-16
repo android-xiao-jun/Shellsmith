@@ -6,6 +6,7 @@ const STRICT_STRING_BYTES_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ManifestFacts {
+    pub application_id: Option<String>,
     pub min_sdk: Option<u32>,
     pub target_sdk: Option<u32>,
     pub extract_native_libs: Option<bool>,
@@ -62,7 +63,12 @@ fn parse_manifest(bytes: &[u8]) -> Result<ManifestFacts, String> {
 }
 
 fn parse_binary_manifest(bytes: &[u8]) -> Result<ManifestFacts, String> {
-    parse_binary_manifest_all(bytes).map(|(facts, _)| facts)
+    let (mut facts, _) = parse_binary_manifest_all(bytes)?;
+    // 应用标识只取自严格解析。无法确认身份时，仍保留原来的兼容性预检结果。
+    facts.application_id = parse_application_metadata(bytes)
+        .ok()
+        .map(|m| m.package_name);
+    Ok(facts)
 }
 
 pub(crate) fn parse_application_metadata(
@@ -743,6 +749,10 @@ mod tests {
     #[test]
     fn application_二进制清单读取包名直接名称和合并版本码() {
         let manifest = application_manifest_fixture("com.example.demo", "演示应用", u32::MAX, 1);
+        assert_eq!(
+            parse_manifest(&manifest).unwrap().application_id.as_deref(),
+            Some("com.example.demo")
+        );
         let metadata = parse_application_metadata(&manifest).expect("应用元数据应可解析");
         assert_eq!(metadata.package_name, "com.example.demo");
         assert_eq!(metadata.label, ManifestLabel::Text("演示应用".to_string()));

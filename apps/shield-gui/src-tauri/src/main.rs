@@ -48,15 +48,12 @@ use file_ops::{
     open_url as open_url_impl, show_in_folder as show_in_folder_impl,
 };
 use protect_runner::{
-    execute_protect_apk, AiResistanceRequest, CancelHandle, EnvironmentPolicyRequest,
-    ProtectExecution, ProtectionProfileRequest, RuntimeMode,
+    execute_protect_apk, AiResistanceRequest, EnvironmentPolicyRequest, ProtectExecution,
+    ProtectionProfileRequest, RuntimeMode,
 };
 use signing::{execute_sign_apk, query_keystore_aliases};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
-use task_manager::{TaskKind, TaskManager, TaskSnapshot};
+use std::sync::atomic::Ordering;
+use task_manager::{TaskKind, TaskManager, TaskSnapshot, TaskStatus};
 use tauri::Manager;
 use updates::{check_update_impl, UpdateCheckResult};
 
@@ -120,9 +117,8 @@ async fn protect_aab(
     telemetry_state: tauri::State<'_, AppConfigState>,
     certificate_state: tauri::State<'_, CertificateStoreState>,
     request: aab_runner::AabProtectRequest,
-    cancel_handle: tauri::State<'_, CancelHandle>,
     task_manager: tauri::State<'_, TaskManager>,
-) -> Result<(), String> {
+) -> Result<TaskStatus, String> {
     let certificate = certificate_state
         .get_certificate(&request.certificate_id)?
         .ok_or_else(|| "未找到 AAB 签名证书".to_string())?;
@@ -155,7 +151,6 @@ async fn protect_aab(
         request,
         certificate,
         resource_byos,
-        cancel_handle,
         task_manager.inner().clone(),
     )
     .await;
@@ -199,9 +194,8 @@ async fn protect_apk(
     telemetry_state: tauri::State<'_, AppConfigState>,
     certificate_state: tauri::State<'_, CertificateStoreState>,
     request: ProtectRequest,
-    cancel_handle: tauri::State<'_, CancelHandle>,
     task_manager: tauri::State<'_, TaskManager>,
-) -> Result<(), String> {
+) -> Result<TaskStatus, String> {
     let byos = request
         .byos_profile_id
         .as_deref()
@@ -267,7 +261,6 @@ async fn protect_apk(
             signing_certificate,
             signed_output: request.signed_output,
         },
-        cancel_handle,
         task_manager.inner().clone(),
     )
     .await;
@@ -282,8 +275,11 @@ async fn protect_apk(
 }
 
 #[tauri::command]
-fn cancel_protect(cancel_handle: tauri::State<'_, CancelHandle>) {
-    cancel_handle.inner().0.store(true, Ordering::SeqCst);
+fn cancel_protect(task_id: String, manager: tauri::State<'_, TaskManager>) -> Result<(), String> {
+    manager
+        .protection_cancel(&task_id)?
+        .store(true, Ordering::SeqCst);
+    Ok(())
 }
 
 #[tauri::command]
@@ -422,6 +418,7 @@ async fn sign_apk(
         false,
         result,
     )
+    .map(|_| ())
 }
 
 #[tauri::command]
@@ -579,7 +576,6 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(CancelHandle(Arc::new(AtomicBool::new(false))))
         .manage(channel_runner::ChannelCancelHandle::default())
         .manage(ios_runner::IosCancelHandle::default())
         .manage(telemetry::TelemetryRuntime::default())

@@ -11,8 +11,20 @@ STANDARD_RESOURCES="$PROJECT_ROOT/shield-stub/build/outputs/resources/resources.
 API19_OUTPUT="$PROJECT_ROOT/shield-stub/build/experiments/api19"
 LEGACY_RESOURCES="$PROJECT_ROOT/shield-stub/build/outputs/resources/resources-api19.zip"
 
+for python_bin in python3 python; do
+    if "$python_bin" -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; then
+        break
+    fi
+    python_bin=""
+done
+[[ -n "$python_bin" ]] || { echo "错误：请安装 Python 3.8+ 并加入 PATH" >&2; exit 1; }
+
 if [[ "${SKIP_STANDARD_STUB_BUILD:-0}" != "1" ]]; then
-    "$PROJECT_ROOT/scripts/build-stub.sh"
+    if [[ "${OS:-}" == "Windows_NT" ]]; then
+        powershell.exe -NoProfile -NonInteractive -File "$(cygpath -w "$SCRIPT_DIR/build-stub.ps1")"
+    else
+        "$PROJECT_ROOT/scripts/build-stub.sh"
+    fi
 fi
 
 ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
@@ -82,82 +94,6 @@ STUB_METHOD_CHECK_ENV="${OBFUSCATED_CHECK_ENV:-r}" \
 STUB_METHOD_GET_SIG="${OBFUSCATED_SIGNATURE:-getSignatureSha256}" \
     "$PROJECT_ROOT/scripts/verify-android-api19-native.sh"
 
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mocika-api19-resources.XXXXXX")"
-trap 'rm -rf "$WORK_DIR"' EXIT
-
-unzip -q "$STANDARD_RESOURCES" -d "$WORK_DIR"
-find "$WORK_DIR" -type f -name '.DS_Store' -delete
-rm -rf "$WORK_DIR/__MACOSX"
-# API 19 的验证产物只有 armeabi-v7a；不要把由现代 API 构建的其它 ABI
-# 伪装进 legacy 包，否则旧设备可能选中无法加载的 Native 库。
-rm -rf "$WORK_DIR/lib/arm64-v8a" "$WORK_DIR/lib/x86" "$WORK_DIR/lib/x86_64"
-cp "$API19_OUTPUT/jniLibs/armeabi-v7a/libmocikashield.so" \
-    "$WORK_DIR/lib/armeabi-v7a/libmocikashield.so"
-perl -pi -e 's/"min_android_api": 21/"min_android_api": 19/' "$WORK_DIR/metadata.json"
-perl -pi -e 's/"native_archive_refs": true/"native_archive_refs": false/' "$WORK_DIR/metadata.json"
-perl -pi -e 's/"offline_key_provider": true/"offline_key_provider": false/' "$WORK_DIR/metadata.json"
-perl -pi -e 's/"xop_pvm2": true/"xop_pvm2": false/' "$WORK_DIR/metadata.json"
-# API 19 兼容资源不含 PVM2 运行时，因此不应声明 PVM2 镜像格式版本。
-perl -ni -e 'print unless m{"xop_pvm2_format":}' "$WORK_DIR/metadata.json"
-perl -pi -e 's/"native_so_text": true/"native_so_text": false/' "$WORK_DIR/metadata.json"
-perl -pi -e 's/"native_so_functions": true/"native_so_functions": false/' "$WORK_DIR/metadata.json"
-perl -ni -e 'print unless m{"native_so_format":}' "$WORK_DIR/metadata.json"
-perl -0pi -e 's/"supported_architectures":\s*\[[^\]]*\]/"supported_architectures": [\n    "armeabi-v7a"\n  ]/' "$WORK_DIR/metadata.json"
-if ! grep -q '"min_android_api": 19' "$WORK_DIR/metadata.json"; then
-    echo "错误：Android 4.4 兼容资源元数据未正确设置 min_android_api=19"
-    exit 1
-fi
-if ! grep -q '"xop_pvm2": false' "$WORK_DIR/metadata.json"; then
-    echo "错误：Android 4.4 兼容资源必须显式禁用 Xop PVM2"
-    exit 1
-fi
-if grep -q '"xop_pvm2_format"' "$WORK_DIR/metadata.json"; then
-    echo "错误：Android 4.4 兼容资源不包含 PVM2 运行时，不得声明 xop_pvm2_format"
-    exit 1
-fi
-if ! grep -q '"armeabi-v7a"' "$WORK_DIR/metadata.json" \
-    || grep -Eq '"(arm64-v8a|x86|x86_64)"' "$WORK_DIR/metadata.json"; then
-    echo "错误：Android 4.4 兼容资源元数据只能声明 armeabi-v7a"
-    exit 1
-fi
-
-mkdir -p "$API19_OUTPUT"
-rm -f "$LEGACY_RESOURCES"
-if [[ "${OS:-}" == "Windows_NT" ]]; then
-    WINDOWS_WORK_DIR="$(cygpath -w "$WORK_DIR")"
-    WINDOWS_RESOURCES="$(cygpath -w "$LEGACY_RESOURCES")"
-    MOCIKA_WORK_DIR="$WINDOWS_WORK_DIR" \
-    MOCIKA_RESOURCES="$WINDOWS_RESOURCES" \
-        powershell.exe -NoProfile -NonInteractive -Command '
-            $ErrorActionPreference = "Stop"
-            $files = @(
-                (Join-Path $env:MOCIKA_WORK_DIR "stub-classes.dex"),
-                (Join-Path $env:MOCIKA_WORK_DIR "lib"),
-                (Join-Path $env:MOCIKA_WORK_DIR "metadata.json")
-            )
-            Compress-Archive -Path $files -DestinationPath $env:MOCIKA_RESOURCES -Force
-        '
-else
-    (
-        cd "$WORK_DIR"
-        zip -qr "$LEGACY_RESOURCES" stub-classes.dex lib metadata.json
-    )
-fi
-
-if ! unzip -tq "$LEGACY_RESOURCES" >/dev/null; then
-    echo "错误：Android 4.4 兼容资源包 ZIP 完整性校验失败"
-    exit 1
-fi
-for required_entry in stub-classes.dex lib/armeabi-v7a/libmocikashield.so metadata.json; do
-    if ! unzip -Z1 "$LEGACY_RESOURCES" \
-        | awk -v required="$required_entry" '$0 == required { found = 1 } END { exit !found }'; then
-        echo "错误：Android 4.4 兼容资源包缺少 $required_entry"
-        exit 1
-    fi
-done
-if unzip -Z1 "$LEGACY_RESOURCES" | grep -Eq '^lib/(arm64-v8a|x86|x86_64)/'; then
-    echo "错误：API19 资源包意外包含非 armeabi-v7a Native 库"
-    exit 1
-fi
-
+"$python_bin" "$SCRIPT_DIR/package_api19.py" "$STANDARD_RESOURCES" \
+    "$API19_OUTPUT/jniLibs/armeabi-v7a/libmocikashield.so" "$LEGACY_RESOURCES"
 echo "Android API 19 兼容资源包构建完成：$LEGACY_RESOURCES"

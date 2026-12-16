@@ -5,7 +5,7 @@ use crate::failure_diagnostic::ExecutionFailure;
 use shield_core::diagnostic::{Diagnostic, FailureCode, ToolName};
 use shield_core::{
     keytool::keytool_command,
-    sign_apk_with_progress as shield_sign_apk,
+    signing::sign_with_pending_key as shield_sign_apk,
     utils::{create_temp_dir, find_keytool},
     write_password_file, KeystoreType, ShieldError, SignOptions, SigningProgressStep,
     SigningVersions,
@@ -13,15 +13,22 @@ use shield_core::{
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(crate) struct AutoSign<'a> {
+    pub(crate) cancel: &'a AtomicBool,
+    pub(crate) pending_key: Option<shield_core::PendingKey>,
+}
+
 pub(crate) fn execute_sign_apk(
     app: &tauri::AppHandle,
     apk_path: String,
     output_path: Option<String>,
     apksigner_path: Option<String>,
     certificate: CertificateRecord,
-    cancel: Option<&AtomicBool>,
+    auto: Option<AutoSign<'_>>,
     mut on_progress: impl FnMut(&str, &str) -> Result<(), String>,
 ) -> Result<(), ExecutionFailure> {
+    let cancel = auto.as_ref().map(|task| task.cancel);
+    let pending_key = auto.and_then(|task| task.pending_key);
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return Err(ExecutionFailure::from_shield(ShieldError::Cancelled));
     }
@@ -57,14 +64,18 @@ pub(crate) fn execute_sign_apk(
         },
     };
     let mut cancelled_at_commit = false;
-    let result = shield_sign_apk(&opts, |step| {
-        let (cancelled_at_checkpoint, progress) = signing_step_progress(step, cancel);
-        if cancelled_at_checkpoint {
-            cancelled_at_commit = true;
-        }
-        let (step, message) = progress?;
-        on_progress(step, message)
-    });
+    let result = shield_sign_apk(
+        &opts,
+        |step| {
+            let (cancelled_at_checkpoint, progress) = signing_step_progress(step, cancel);
+            if cancelled_at_checkpoint {
+                cancelled_at_commit = true;
+            }
+            let (step, message) = progress?;
+            on_progress(step, message)
+        },
+        pending_key,
+    );
     match result {
         Ok(()) => Ok(()),
         // 只有提交检查点主动中止才算取消；迟到的取消标志不能覆盖提交或恢复失败。

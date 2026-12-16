@@ -1,0 +1,20 @@
+{
+  "tag": "v1.12.1",
+  "commit": "3699eb6e546b23a066c9754594f9795531bf52a7",
+  "archive_sha256": "dfb71d6c5daeeb8e90f60aaf2a6870a75eee0ddf856ac51c2d098b13ebebd177",
+  "count": 1,
+  "infrastructure_ok": true,
+  "totals": {"通过": 1, "失败": 0, "未完成": 0},
+  "results": [{
+    "package": "com.darkempire78.opencalculator",
+    "versionCode": 53,
+    "sha256": "2642613868a8a80f0ce963a4863bc153e7281b97b3bbdf36ca92a99dded7134a",
+    "scenario": "2+3=5",
+    "checks": {
+      "35": {"build":"通过","original":"通过","baseline":"通过","protected":"通过"},
+      "28": {"build":"通过","original":"通过","baseline":"通过","protected":"通过"}
+    },
+    "status": "通过"
+  }],
+  "all_passed": true
+}
