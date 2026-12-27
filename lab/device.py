@@ -18,8 +18,12 @@ CALC = "com.darkempire78.opencalculator"
 VARIANTS = ("original", "baseline", "protected")
 
 
+def adb_command(*args):
+    return [SDK / "platform-tools/adb", "-s", f"emulator-{PORT}", *args]
+
+
 def adb(*args, timeout=40):
-    return run(SDK / "platform-tools/adb", "-s", f"emulator-{PORT}", *args, timeout=timeout).strip()
+    return run(*adb_command(*args), timeout=timeout).strip()
 
 
 def shell(*args):
@@ -27,13 +31,13 @@ def shell(*args):
 
 
 def offline(api):
-    # 在 API 35 上直接关闭无线电并检查实际默认网络。移动数据偏好不代表当前连接。
+    # 在 API 35 及以上直接关闭无线电并检查实际默认网络。移动数据偏好不代表当前连接。
     reason = "等待网络服务"
     for attempt in range(12):
         try:
             reason = "关闭 Wi-Fi"
             shell("svc", "wifi", "disable")
-            if api == 35:
+            if api >= 35:
                 reason = "开启飞行模式"
                 shell("cmd", "connectivity", "airplane-mode", "enable")
             else:
@@ -42,7 +46,7 @@ def offline(api):
             time.sleep(1)
             reason = "核对 Wi-Fi"
             if shell("settings", "get", "global", "wifi_on") == "0":
-                if api == 35:
+                if api >= 35:
                     reason = "核对飞行模式"
                     if shell("cmd", "connectivity", "airplane-mode") == "enabled":
                         reason = "核对默认网络"
@@ -61,12 +65,25 @@ def offline(api):
     raise RuntimeError(f"无法确认模拟器离线（{reason}）")
 
 
+def graphics_backend(api, fallback=False):
+    if api == 28:
+        return "software"
+    requested = os.getenv("LAB_RENDERER") if os.getenv("SHARD") == "35-source" else None
+    gpu = requested or "swiftshader"
+    if gpu not in ("swiftshader", "lavapipe", "swangle"):
+        raise ValueError("不支持的模拟器图形后端")
+    if fallback:
+        return "swangle" if gpu == "lavapipe" else "lavapipe"
+    return gpu
+
+
 @contextmanager
-def emulator(log, home, avd, api, variant):
+def emulator(log, home, avd, api, variant, *, fallback=False, page16k=False):
     reserve(2048 * MIB)
     env = dict(os.environ, ANDROID_AVD_HOME=str(home), ANDROID_SDK_ROOT=str(SDK))
+    image = "google_apis_ps16k" if page16k else "google_apis"
     subprocess.run(["avdmanager", "create", "avd", "-n", avd, "-p", home / avd,
-                    "-k", f"system-images;android-{api};google_apis;x86_64"],
+                    "-k", f"system-images;android-{api};{image};x86_64"],
                    input="no\n", text=True, check=True, env=env, timeout=90,
                    stdout=subprocess.DEVNULL)
     global PORT
@@ -84,10 +101,14 @@ def emulator(log, home, avd, api, variant):
     print(avd, "检查硬件加速", flush=True)
     subprocess.run([SDK / "emulator/emulator", "-accel-check"], check=True, timeout=20, env=env)
     with log.open("w") as f:
-        gpu = "software" if api == 28 else "swiftshader"
+        # 同一后端禁用 Vulkan 仍可能退出，重试时换用另一套软件渲染后端。
+        gpu = graphics_backend(api, fallback)
+        print(avd, "软件渲染", gpu, flush=True)
+        # 自有应用专项需要保留后台主进程。普通回归沿用原有设备参数。
+        memory = ["-memory", "4096"] if page16k else []
         proc = subprocess.Popen([SDK / "emulator/emulator", "-avd", avd, "-port", str(PORT),
                                  "-read-only", "-no-snapshot", "-no-window", "-no-boot-anim",
-                                 "-no-audio", "-camera-back", "none", "-gpu", gpu],
+                                 "-no-audio", "-camera-back", "none", "-gpu", gpu, *memory],
                                 stdout=f, stderr=subprocess.STDOUT, env=env)
         try:
             deadline = time.monotonic() + 180
@@ -128,7 +149,9 @@ def emulator(log, home, avd, api, variant):
 def window_nodes():
     for attempt in range(3):
         raw = adb("exec-out", "uiautomator", "dump", "/dev/tty")
-        if "null root node returned" not in raw or "</hierarchy>" in raw:
+        # 列表仍在滚动时系统可能尚未空闲。只重新取树，不再发送翻页或点击。
+        if "</hierarchy>" in raw or not any(message in raw.lower() for message in
+                                             ("null root node returned", "could not get idle state")):
             break
         if attempt < 2:
             print("界面树尚未就绪，重新读取", attempt+1, flush=True)
@@ -171,8 +194,27 @@ def calculate(nodes, pkg=CALC):
     return "2+3=5"
 
 
+def check_list(pkg, nodes, result):
+    # 仅在离线模拟器中对标准列表发翻页键，不点击未知按钮，不保留界面文本。
+    if not any(n.get("scrollable") == "true" and n.get("enabled") == "true"
+               and n.get("class", "").endswith(("ListView", "RecyclerView", "ScrollView"))
+               for n in nodes):
+        return
+    def layout(items):
+        return [(n.get("class"), n.get("bounds"), n.get("text")) for n in items]
+    result["step"] = "列表翻页"
+    foreground(pkg)
+    shell("input", "keyevent", "KEYCODE_PAGE_DOWN")
+    time.sleep(0.4)
+    foreground(pkg)
+    after = tree(pkg)
+    if not after:
+        raise Observation("界面树缺少可验证内容")
+    result["list_changed"] = int(layout(nodes) != layout(after))
+
+
 def explore(pkg, nodes, result):
-    # 只有已审查的离线流程可以点击。其他应用只盘点可见控件。
+    # 只有已审查的离线流程可以点击。源码回归还可检查标准列表翻页。
     result["controls"] = sum(n.get("clickable") == "true" for n in nodes)
     if pkg in (CALC,"org.fossify.math"):
         result["step"] = "运算"
@@ -197,6 +239,9 @@ def explore(pkg, nodes, result):
             raise ValueError("搜索词未进入搜索框")
         result["business"] = "搜索框输入已确认"
         result["exploration"] = ["打开搜索","输入测试词"]
+    elif os.getenv("TAG", "").startswith("source-") or (
+            os.getenv("SHARD") == "35-source" and os.getenv("LAB_PACKAGES")):
+        check_list(pkg, nodes, result)
 
 
 class Observation(ValueError):
@@ -329,6 +374,59 @@ def stop_for_cold_start(pkg):
     raise Observation("旧进程或窗口未退出")
 
 
+def memory_pss_kb(memory):
+    # Android 9 的摘要用 TOTAL，旧表格则用 TOTAL 行第一列。不能把 RSS 或 Swap 当作 PSS。
+    for pattern in (r"^\s*TOTAL PSS:[ \t]*(\d{1,9})\b",
+                    r"^\s*TOTAL:[ \t]*(\d{1,9})\b",
+                    r"^\s*TOTAL[ \t]+(\d{1,9})[ \t]+\d+[ \t]+\d+\b"):
+        match = re.search(pattern, memory, re.M)
+        if match:
+            return int(match[1])
+    return None
+
+
+def launch_activity(component):
+    # 非零退出也可能在标准错误中说明原因。只传出固定分类，不记录原始诊断。
+    cmd = adb_command("shell", "am", "start", "-W", "-n", "'" + component + "'")
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=40)
+    launch = proc.stdout.strip()
+    if not proc.returncode and re.search(r"^Status: ok$", launch, re.M):
+        return launch
+    launch += "\n" + proc.stderr
+    if re.search(r"^Status: timeout$", launch, re.M):
+        raise Observation("启动等待超时")
+    if "Permission Denial" in launch or "SecurityException" in launch:
+        raise Observation("启动权限被拒绝")
+    if "Error type 3" in launch or "unable to resolve Intent" in launch:
+        raise Observation("启动入口不存在")
+    raise Observation("启动命令未成功")
+
+
+def startup_ms(launch, expected):
+    # 旧系统不返回 LaunchState，只有已强停或首次安装时可以推断冷启。
+    state = re.search(r"^LaunchState:[ \t]*(.*)$", launch, re.M)
+    if (state and state[1].strip() != expected) or (not state and expected != "COLD"):
+        return None
+    elapsed = re.search(r"^TotalTime:[ \t]*(\d{1,7})$", launch, re.M)
+    return (int(elapsed[1]) or None) if elapsed else None
+
+
+def cold_readings(pkg, launch, result):
+    ms = startup_ms(launch, "COLD")
+    if ms is None:
+        return
+    result["cold_ms"] = ms
+    try:
+        pid = shell("pidof", pkg)
+        if not pid.isdigit():
+            return
+        pss = memory_pss_kb(adb("shell", "dumpsys", "meminfo", pid, timeout=8))
+        if pss and shell("pidof", pkg) == pid:
+            result["pss_kb"] = pss
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        pass
+
+
 def test_one(path, expected, pkg, activity, result):
     if not PACKAGE.fullmatch(pkg) or (activity and not re.fullmatch(r"[a-zA-Z0-9_.$]+", activity)):
         raise ValueError("非法应用入口")
@@ -357,12 +455,16 @@ def test_one(path, expected, pkg, activity, result):
             time.sleep(1)
         elif step == "二次冷启":
             stop_for_cold_start(pkg)
-        launch = shell("am", "start", "-W", "-n", "'" + component + "'")
-        if not re.search(r"^Status: ok$", launch, re.M):
-            raise Observation("启动命令未成功")
+        launch = launch_activity(component)
         time.sleep(2)
         foreground(pkg, handle_dialogs=True)
         result[step] = launch
+        if step == "二次冷启":
+            cold_readings(pkg, launch, result)
+        else:
+            ms = startup_ms(launch, "COLD" if step == "首启" else "HOT")
+            if ms is not None:
+                result["first_ms" if step == "首启" else "hot_ms"] = ms
         if step == "首启":
             result["step"] = "界面检查"
             for _ in range(2):
@@ -399,6 +501,7 @@ def check_device(api, meta):
     if meta.exists() and json.loads(meta.read_text()) != spec:
         raise RuntimeError("模拟器配置在测试期间发生改变")
     save(meta, spec)
+    return spec
 
 
 def test_case(row, variant):
@@ -434,22 +537,42 @@ def smoke(rows, api):
     for variant in VARIANTS:
         cursor = 0
         restarts = 0
+        retry = None
+        generation = 0
         while cursor < len(usable):
             log = target / (variant + ".log")
-            avd = f"ShellsmithLab{api}_{restarts}_{variant}"
+            avd = f"ShellsmithLab{api}_{generation}_{variant}"
+            generation += 1
             try:
-                with tempfile.TemporaryDirectory(dir=target) as tmp, emulator(log, Path(tmp), avd, api, variant) as proc:
+                options = {"fallback": True} if retry == cursor else {}
+                with tempfile.TemporaryDirectory(dir=target) as tmp, emulator(log, Path(tmp), avd, api, variant, **options) as proc:
                     check_device(api, target / "device.json")
                     while cursor < len(usable):
                         if proc.poll() is not None or adb("emu", "avd", "name").partition("\n")[0] != avd:
                             raise RuntimeError("模拟器身份已改变")
                         pkg, result = test_case(usable[cursor], variant)
                         if proc.poll() is not None:
+                            print(variant, pkg, "模拟器意外退出", proc.returncode, "重试模式", retry == cursor, flush=True)
+                            if retry == cursor:
+                                # 同一用例期间两次进程退出，保留缺测，不能把整片后续样本都丢掉。
+                                yield pkg, variant, {"step": "未完成", "reason": "模拟器退出"}
+                                cursor += 1
+                                retry = None
+                            else:
+                                retry = cursor
                             raise RuntimeError("模拟器意外退出")
+                        if options:
+                            result["graphics_retry"] = 1
+                        retry = None
                         # 消费者先落盘，再清理本应用。重建后从下一条未记录的样本继续。
                         yield pkg, variant, result
                         cursor += 1
                         print(variant, pkg, result["step"], result.get("reason", ""), flush=True)
+                        if "list_changed" in result:
+                            print("列表翻页", variant, pkg, "已变化" if result["list_changed"] else "未变化", flush=True)
+                        if options:
+                            # 回退图形环境只用于当前应用，其余样本恢复默认配置。
+                            break
                         if result.get("installed"):
                             clean(pkg)
             except (RuntimeError, OSError, subprocess.SubprocessError) as exc:

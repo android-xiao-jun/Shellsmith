@@ -94,8 +94,6 @@ public class StubApp extends Application {
                 componentFactoryActive = true;
             } else {
                 // BYOS 的旧系统 Keystore 启动适配需要已 attach 的壳 Application。
-                List<File> dexFiles = Ld.prepareDexFiles(this);
-                if (startupProfiler != null) startupProfiler.stage("file_dex", dexFiles.size(), 0);
                 loader = base.getClassLoader();
                 // ponytail: 仅并行一个 SO 准备任务；更细调度需计时证明收益，全部校验汇合后才启动原应用。
                 java.util.concurrent.FutureTask<File> nativePreparation = new java.util.concurrent.FutureTask<>(
@@ -105,9 +103,8 @@ public class StubApp extends Application {
                         });
                 Thread worker = new Thread(nativePreparation, "shellsmith-native-cache");
                 worker.setDaemon(true);
-                worker.start();
                 try {
-                    DexInjector.inject(base, dexFiles);
+                    DexCache.load(this, loader, worker, startupProfiler);
                     if (startupProfiler != null) startupProfiler.stage("file_inject", 0, 0);
                     File directory = nativePreparation.get();
                     MocikaAssets.activateNativeOverlay(base);
@@ -134,6 +131,7 @@ public class StubApp extends Application {
             TheRouterCompat.prepare(this);
             if (startupProfiler != null) startupProfiler.stage("application_attach", 0, 0);
         } catch (Exception e) {
+            ByosKeyClient.handleStartupFailure(e);
             throw new RuntimeException("init", e);
         }
     }
@@ -205,7 +203,13 @@ public class StubApp extends Application {
     @Override
     public Context getApplicationContext() {
         // 框架会在 onCreate 之前安装 Provider。Hilt 需要宿主自身的组件接口。
-        return applicationReady ? realApp : this;
+        if (!applicationReady) return this;
+        // Provider 在主线程安装，框架刚登记入口时同步宿主引用，保证嵌套取值一致。
+        if (super.getApplicationContext() == this
+                && android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            replaceAppReferences(realApp);
+        }
+        return realApp;
     }
 
     private static Method findMethod(Class<?> clazz, String name, Class<?>... params)
@@ -241,14 +245,12 @@ public class StubApp extends Application {
         }
         Method attach = Application.class.getDeclaredMethod("attach", Context.class);
         attach.setAccessible(true);
-        // 复用入口的 ContextWrapper。自定义上下文仍接收框架原始的 base。
-        boolean standard = app.getClass().getMethod("getApplicationContext")
-                .getDeclaringClass() == ContextWrapper.class;
-        // 没有自定义 Application 的包无需代理宿主接口，保留框架的原始上下文。
-        attach.invoke(app, standard && app.getClass() != Application.class ? this : base);
+        // 广播分发需要原始框架上下文。不能把入口 Application 作为宿主的 base。
+        attach.invoke(app, base);
         realApp = app;
         // 自定义实现可能返回语言配置 Context。AndroidX 在 Provider 阶段仍需要 Application。
-        applicationReady = standard;
+        applicationReady = app.getClass().getMethod("getApplicationContext")
+                .getDeclaringClass() == ContextWrapper.class;
     }
 
     private String getRealAppName() {

@@ -535,6 +535,8 @@ mod tests {
                 if accepted {
                     assert_eq!(result.matches("android.permission.INTERNET").count(), 1);
                     assert!(result.contains("dev.mocika.shield.BYOS"));
+                    assert!(!result.contains("ByosRecoveryActivity"));
+                    assert!(!result.contains(":shellsmith_recovery"));
                     assert_eq!(
                         result.contains("com.android.vending"),
                         auth == crate::ByosAuth::PlayIntegrity

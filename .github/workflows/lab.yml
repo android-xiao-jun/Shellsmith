@@ -5,9 +5,21 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 填写已发布的版本标签，或填 source 定向验证所选分支源码
+        description: 发布标签，或 source 定向验证、source-full 千款验证、source-stress 渠道压力测试、source-perf 冷启动对照、source-16k 内存页验证（分支源码不发布）
         required: true
         type: string
+      packages:
+        description: 仅 source 可选，填写千款清单内的包名，英文逗号分隔，最多 16 款。留空使用固定定向名单
+        type: string
+        required: false
+      renderer:
+        description: 仅 source 定向验证使用的模拟器图形后端，三组使用相同首选项
+        type: choice
+        default: swiftshader
+        options:
+          - swiftshader
+          - lavapipe
+          - swangle
       publish:
         description: 仅从 main 复测时向原版本追加报告并刷新官网
         required: false
@@ -24,19 +36,22 @@ permissions:
 
 jobs:
   plan:
-    if: github.event_name != 'workflow_dispatch' || inputs.tag != 'source'
+    if: github.event_name != 'workflow_dispatch' || (inputs.tag != 'source' && inputs.tag != 'source-stress' && inputs.tag != 'source-perf' && inputs.tag != 'source-16k')
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.plan.outputs.tag }}
       commit: ${{ steps.plan.outputs.commit }}
       count: ${{ steps.plan.outputs.count }}
       shards: ${{ steps.plan.outputs.shards }}
-      digest: ${{ steps.asset.outputs.digest }}
+      digest: ${{ steps.asset.outputs.digest || steps.source_bundle.outputs.digest }}
     steps:
+      - name: 全量回归不接受按包名筛选
+        if: inputs.packages != ''
+        run: exit 1
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          sparse-checkout: lab
+          sparse-checkout: ${{ inputs.tag != 'source-full' && 'lab' || '' }}
       - run: python3 -m unittest discover -s lab -v
       - name: 锁定发布版本与样本
         id: plan
@@ -51,7 +66,10 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$REQUESTED" == true ]]; then
             test "$GITHUB_REF" = refs/heads/main
           fi
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$TAG" == source-full ]]; then
+            test "$REQUESTED" != true
+            TAG="source-$GITHUB_SHA"
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             COUNT=1
             TAG=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)
           elif [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
@@ -60,7 +78,11 @@ jobs:
             TAG="v$version"
           fi
           shards=$(python3 lab/regression.py plan)
-          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" -q .sha)
+          if [[ "$TAG" == "source-$GITHUB_SHA" ]]; then
+            commit=$GITHUB_SHA
+          else
+            commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" -q .sha)
+          fi
           [[ -z "$SOURCE" || "$commit" == "$SOURCE" ]]
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
@@ -68,6 +90,7 @@ jobs:
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
       - name: 检查已公开的 Linux CLI 包
         id: asset
+        if: inputs.tag != 'source-full'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.plan.outputs.tag }}
@@ -79,6 +102,28 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "digest=${digest#sha256:}" >> "$GITHUB_OUTPUT"
 
+      - uses: actions/setup-java@v5
+        if: inputs.tag == 'source-full'
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - uses: android-actions/setup-android@v4
+        if: inputs.tag == 'source-full'
+        with:
+          packages: platform-tools
+      - name: 构建分支源码供所有分片复用
+        id: source_bundle
+        if: inputs.tag == 'source-full'
+        run: bash lab/source-bundle.sh
+      - uses: actions/upload-artifact@v7
+        if: inputs.tag == 'source-full'
+        with:
+          name: source-${{ github.sha }}
+          path: ${{ runner.temp }}/source.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
   test:
     name: ${{ needs.plan.outputs.tag }} · API-分片 ${{ matrix.shard }}
     needs: plan
@@ -86,7 +131,7 @@ jobs:
     timeout-minutes: 150
     strategy:
       fail-fast: false
-      max-parallel: 8
+      max-parallel: ${{ inputs.tag == 'source-full' && 16 || 8 }}
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     env:
@@ -107,7 +152,23 @@ jobs:
       - uses: android-actions/setup-android@v4
         with:
           packages: platform-tools
+      - uses: actions/download-artifact@v8
+        if: inputs.tag == 'source-full'
+        with:
+          name: source-${{ github.sha }}
+          path: ${{ runner.temp }}
+      - name: 校验并解压源码构建包
+        if: inputs.tag == 'source-full'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          test "$COMMIT" = "$GITHUB_SHA"
+          echo "$ARCHIVE_SHA  source.tar.gz" | sha256sum --check -
+          tar -xzf source.tar.gz
+          test -s source/lib/xop-pvm2-packer.jar
+          echo "LAB_BUNDLE=$RUNNER_TEMP/source" >> "$GITHUB_ENV"
       - name: 校验并解压发布包
+        if: inputs.tag != 'source-full'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -121,10 +182,15 @@ jobs:
           echo "LAB_BUNDLE=$RUNNER_TEMP/$bundle" >> "$GITHUB_ENV"
       - &emulator
         name: 安装隔离模拟器镜像
+        env:
+          PAGE_16K: ${{ inputs.tag == 'source-16k' }}
+        if: inputs.tag != 'source-stress'
         run: |
           set -euo pipefail
           api=${SHARD%%-*}
-          image="system-images;android-$api;google_apis;x86_64"
+          flavor=google_apis
+          if [[ "$PAGE_16K" == true ]]; then flavor=google_apis_ps16k; fi
+          image="system-images;android-$api;$flavor;x86_64"
           # 每次重新创建设备节点时，都只授予当前运行用户访问权。
           printf 'KERNEL=="kvm", OWNER="%s", MODE="0600", OPTIONS+="static_node=kvm"\n' "$(id -un)" |
             sudo tee /etc/udev/rules.d/99-shellsmith-lab-kvm.rules > /dev/null
@@ -148,52 +214,86 @@ jobs:
           retention-days: 3
 
   source:
-    name: 源码定向回归 · API 35
-    if: github.event_name == 'workflow_dispatch' && inputs.tag == 'source'
+    name: ${{ inputs.tag == 'source-16k' && format('16 KB 内存页 · API {0}', matrix.api) || inputs.tag == 'source-stress' && '自有渠道应用压力验证' || inputs.tag == 'source-perf' && '冷启动与内存对照 · API 35' || '源码定向回归 · API 35' }}
+    if: github.event_name == 'workflow_dispatch' && (inputs.tag == 'source' || inputs.tag == 'source-stress' || inputs.tag == 'source-perf' || inputs.tag == 'source-16k')
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: ${{ inputs.tag == 'source-stress' && 180 || 70 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        api: ${{ fromJSON(inputs.tag == 'source-16k' && '[35,36]' || '[35]') }}
     env:
-      SHARD: 35-source
+      SHARD: ${{ matrix.api }}-source
       ANDROID_NDK_VERSION: 29.0.14206865
       ANDROID_NDK_API19_VERSION: 25.2.9519653
     steps:
-      - name: 源码验证不允许发布报告
-        if: inputs.publish
+      - name: 源码验证禁止发布，仅定向回归允许指定包名
+        if: inputs.publish || (inputs.packages != '' && inputs.tag != 'source')
         run: exit 1
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: 构建前校验定向包名
+        if: inputs.tag == 'source' && inputs.packages != ''
+        env:
+          LAB_PACKAGES: ${{ inputs.packages }}
+        run: python3 lab/regression.py check-source
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
       - uses: android-actions/setup-android@v4
         with:
           packages: platform-tools
       - *emulator
       - name: 构建当前提交的运行时与 CLI
+        run: bash lab/source-bundle.sh
+      - name: 构建自有样本
+        if: inputs.tag == 'source-stress' || inputs.tag == 'source-perf' || inputs.tag == 'source-16k'
         run: |
           set -euo pipefail
-          sdkmanager "platforms;android-35" "ndk;${ANDROID_NDK_VERSION}" "ndk;${ANDROID_NDK_API19_VERSION}"
-          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
-          rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
-          cargo install cargo-ndk --locked
-          rustup toolchain install 1.77.2 --profile minimal --target armv7-linux-androideabi
-          make build-stub
-          cargo build --locked --release -p shield-cli
-          bundle="$RUNNER_TEMP/source"
-          mkdir -p "$bundle/bin" "$bundle/lib"
-          ln -s "$PWD/target/release/shield" "$bundle/bin/shield"
-          ln -s "$PWD/shield-stub/build/outputs/resources" "$bundle/resources"
-          ln -s "$PWD/tools/apktool_3.0.3.jar" "$bundle/lib/apktool.jar"
-          ln -s "$PWD/tools/apksigner.jar" "$bundle/lib/apksigner.jar"
-          echo "LAB_BUNDLE=$bundle" >> "$GITHUB_ENV"
+          sdkmanager "cmake;3.22.1"
+          if [[ "$PAGE_16K" == true ]]; then
+            for v in 1 2; do
+              bash scripts/ci-gradle.sh bash shield-stub/gradlew -p tests/fixtures/android-smoke-app :app:assembleRelease \
+                -PfixtureApplicationId=dev.mocika.shield.smoke.page16k -PfixtureVersionCode="$v" --no-daemon
+              bash tests/scripts/build-smoke-multidex.sh tests/fixtures/android-smoke-app/app/build/outputs/apk/release/app-release-unsigned.apk "$LAB_DATA/fixture-$v.apk" 19
+            done
+          else
+            bash scripts/ci-gradle.sh bash shield-stub/gradlew -p tests/fixtures/android-smoke-app :app:assembleRelease --no-daemon
+          fi
+        env:
+          PAGE_16K: ${{ inputs.tag == 'source-16k' }}
+      - name: 验证 16 KB 页大小、原生库、冷启动与同签名升级
+        if: inputs.tag == 'source-16k'
+        run: python3 lab/page_size.py
+      - uses: actions/upload-artifact@v7
+        if: always() && inputs.tag == 'source-16k' && env.LAB_DATA != ''
+        with:
+          name: lab-16k-api-${{ matrix.api }}-${{ github.run_attempt }}
+          path: ${{ env.LAB_DATA }}/page-size.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: 执行渠道压力测试
+        if: inputs.tag == 'source-stress'
+        run: LAB_DATA=$(mktemp -d) python3 lab/batch_stress.py
+      - name: 校验同内容差异并交替测量冷启动与内存
+        if: inputs.tag == 'source-perf'
+        run: |
+          set -euo pipefail
+          bash tests/scripts/build-smoke-multidex.sh tests/fixtures/android-smoke-app/app/build/outputs/apk/release/app-release-unsigned.apk "$LAB_DATA/fixture.apk" 19
+          python3 lab/performance.py
       - name: 验证清单重打包和启动兼容性
+        if: inputs.tag == 'source'
+        env:
+          LAB_RENDERER: ${{ inputs.renderer }}
+          LAB_PACKAGES: ${{ inputs.packages }}
         run: python3 lab/regression.py source
 
   report:
     needs: [plan, test]
-    if: ${{ !cancelled() && needs.plan.outputs.tag != '' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.tag != '' }}
     name: 逐应用报告 · ${{ needs.plan.outputs.tag }}
     runs-on: ubuntu-24.04
     outputs:
@@ -229,7 +329,7 @@ jobs:
   publish:
     needs: [plan, report]
     if: >-
-      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.tag != 'source-full' &&
       (github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.publish)) &&
       needs.report.result == 'success' }}
     permissions:

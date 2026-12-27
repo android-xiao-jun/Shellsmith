@@ -1558,6 +1558,7 @@ fn read_report(server: &Arc<Server>, args: Value) -> Result<ToolResult> {
             "image_version": value.get("image_version"),
             "build": value.get("build"),
             "output_sha256": value.get("output_sha256"),
+            "metrics": value.get("metrics"),
             "methods": value.get("methods").and_then(Value::as_array).map(|rows| rows.len()),
             "dexes": value.get("dexes"),
             "native_vmp": value.get("native_vmp"),

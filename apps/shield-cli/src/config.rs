@@ -85,6 +85,7 @@ impl CliConfig {
             byos_api_key: args.byos_api_key,
             byos_auth: args.byos_auth,
             runtime_cert_sha256: args.runtime_cert_sha256,
+            expected_output_cert_sha256: args.expected_output_cert_sha256,
             runtime_ui: args.runtime_ui.resolve(self.protect.runtime_ui.clone())?,
             ui_packer: args
                 .runtime_ui
@@ -195,6 +196,7 @@ pub(crate) struct ResolvedProtectArgs {
     pub byos_api_key: Option<String>,
     pub byos_auth: Option<shield_core::ByosAuth>,
     pub runtime_cert_sha256: Option<String>,
+    pub expected_output_cert_sha256: Option<String>,
     pub runtime_ui: shield_core::RuntimeUiProtection,
     pub ui_packer: Option<PathBuf>,
     pub excluded_abis: Vec<String>,
@@ -390,11 +392,13 @@ output = "config-out.apk"
         )
         .unwrap();
         let args = ProtectArgs {
+            expected_output_cert_sha256: Some("AB".repeat(32)),
             input: Some(PathBuf::from("cli.apk")),
             output: Some(PathBuf::from("cli-out.apk")),
             ..ProtectArgs::default()
         };
         let resolved = config.merge_protect(args).unwrap();
+        assert_eq!(resolved.expected_output_cert_sha256, Some("AB".repeat(32)));
         assert_eq!(resolved.input, PathBuf::from("cli.apk"));
         assert_eq!(resolved.output, PathBuf::from("cli-out.apk"));
     }

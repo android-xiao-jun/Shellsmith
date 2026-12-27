@@ -54,7 +54,7 @@ pub(crate) fn run_protect(args: ResolvedProtectArgs) -> Result<()> {
         apktool_path: args.apktool,
         resources_path: args.resources,
         apksigner_path: args.apksigner,
-        expected_output_cert_fingerprint: None,
+        expected_output_cert_fingerprint: args.expected_output_cert_sha256,
         runtime_cert_fingerprint: args.runtime_cert_sha256,
         environment_policy: match args.environment_policy {
             EnvironmentPolicyArg::Compatible => EnvironmentPolicy::Compatible,
@@ -1547,21 +1547,13 @@ fn signing_step_message(step: SigningProgressStep) -> &'static str {
 }
 
 pub(crate) fn run_check_apk(path: PathBuf, apksigner: Option<PathBuf>) -> Result<String> {
-    match check_apk(&path, apksigner.as_deref()) {
-        Ok(result) => {
-            let cert_fingerprint = if result.is_signed {
-                extract_apk_cert_fingerprint(&path, apksigner.as_deref()).ok()
-            } else {
-                None
-            };
-            Ok(apk_check_json(
-                result.already_protected,
-                result.is_signed,
-                cert_fingerprint,
-            ))
-        }
-        Err(err) => Err(err),
-    }
+    let (result, certificate) =
+        shield_core::apk_inspect::check_apk_with_certificate(&path, apksigner.as_deref())?;
+    Ok(apk_check_json(
+        result.already_protected,
+        result.is_signed,
+        certificate.ok(),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

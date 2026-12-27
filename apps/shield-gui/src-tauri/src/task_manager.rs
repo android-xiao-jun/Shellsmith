@@ -2,7 +2,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{Emitter, Window};
+use tauri::{Emitter, Manager, Window};
 
 const MAX_LOGS: usize = 200;
 
@@ -84,17 +84,53 @@ impl TaskManager {
         output_path: String,
         first_step: &str,
     ) -> Result<(), String> {
+        let snapshot = self.register(task_id, kind, input_path, output_path, first_step)?;
+        // 状态已登记，界面事件发送失败不能留下永远运行的任务。
+        let _ = emit_snapshot(window, &snapshot);
+        Ok(())
+    }
+
+    fn register(
+        &self,
+        task_id: String,
+        kind: TaskKind,
+        input_path: String,
+        output_path: String,
+        first_step: &str,
+    ) -> Result<TaskSnapshot, String> {
         let mut tasks = self.0.lock().map_err(|_| "任务状态锁已损坏".to_string())?;
         if tasks.contains_key(&task_id) {
             return Err("任务编号已使用，请重新发起任务".into());
         }
-        if tasks
+        let batch = kind == TaskKind::Protect && task_id.starts_with("batch-");
+        let mut active = 0;
+        for task in tasks
             .values()
-            .any(|task| tasks_conflict(task.kind, task.status, kind))
+            .filter(|t| tasks_conflict(t.kind, t.status, kind))
         {
-            return Err(
-                "已有冲突任务正在执行；更新与加固、签名不能同时进行，请等待任务结束".into(),
-            );
+            if !batch
+                || task.kind != TaskKind::Protect
+                || !task.task_id.starts_with("batch-")
+                || task.output_path == output_path
+            {
+                return Err("存在冲突任务，请等待任务结束".into());
+            }
+            active += 1;
+        }
+        if active >= shield_core::batch::MAX_WORKERS {
+            return Err("已达批量加固并发上限".into());
+        }
+        // 历史已独立保存在数据库中，内存中仅保留最近的批量任务快照。
+        if batch {
+            let mut done = tasks
+                .values()
+                .filter(|t| t.status != TaskStatus::Running && t.task_id.starts_with("batch-"))
+                .map(|t| (t.finished_at_ms, t.task_id.clone()))
+                .collect::<Vec<_>>();
+            done.sort_unstable();
+            for (_, id) in done.into_iter().rev().skip(32) {
+                tasks.remove(&id);
+            }
         }
         let now = now_ms();
         let snapshot = TaskSnapshot {
@@ -119,10 +155,7 @@ impl TaskManager {
             signing_started: false,
         };
         tasks.insert(task_id, snapshot.clone());
-        drop(tasks);
-        // 状态已登记，界面事件发送失败不能留下永远运行的任务。
-        let _ = emit_snapshot(window, &snapshot);
-        Ok(())
+        Ok(snapshot)
     }
 
     pub(crate) fn progress(
@@ -149,7 +182,10 @@ impl TaskManager {
         if task.logs.len() > MAX_LOGS {
             task.logs.drain(..task.logs.len() - MAX_LOGS);
         }
-        let snapshot = task.clone();
+        let mut snapshot = task.clone();
+        if task_id.starts_with("batch-") {
+            snapshot.logs = snapshot.logs.pop().into_iter().collect();
+        }
         drop(tasks);
         // 进度已写入快照，事件投递失败不应取消正在进行的操作。
         let _ = emit_snapshot(window, &snapshot);
@@ -173,6 +209,7 @@ impl TaskManager {
         status: TaskStatus,
         error: Option<String>,
         pvm2_failure: Option<shield_core::protection_report::Pvm2FailureSummary>,
+        failure_code: Option<shield_core::diagnostic::FailureCode>,
     ) -> Result<bool, String> {
         let mut tasks = self.0.lock().map_err(|_| "任务状态锁已损坏".to_string())?;
         let task = tasks
@@ -201,6 +238,11 @@ impl TaskManager {
         });
         let snapshot = task.clone();
         drop(tasks);
+        if let Some(store) = window.try_state::<crate::cert_store::CertificateStoreState>() {
+            if crate::workspace::record(&store, &snapshot, failure_code).is_err() {
+                let _ = window.emit("history-write-error", ());
+            }
+        }
         // 状态已终结；界面事件失败不应跳过业务计数或再次执行任务。
         let _ = emit_snapshot(window, &snapshot);
         Ok(true)
@@ -250,6 +292,38 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{TaskKind, TaskStatus};
+    #[test]
+    fn 多线程同时提交仍受上限和输出互斥约束() {
+        let manager = super::TaskManager::default();
+        let add = |id: String, kind, path: String| {
+            manager.register(id, kind, String::new(), path, "CheckTools")
+        };
+        let first = add("batch-first".into(), TaskKind::Protect, "first.apk".into()).unwrap();
+        assert!(add("batch-copy".into(), TaskKind::Protect, "first.apk".into()).is_err());
+        assert!(add("single".into(), TaskKind::Protect, "other.apk".into()).is_err());
+        assert!(add("update".into(), TaskKind::Update, String::new()).is_err());
+        let accepted = std::thread::scope(|scope| {
+            let workers = (0..25)
+                .map(|i| {
+                    scope.spawn(move || {
+                        add(format!("batch-{i}"), TaskKind::Protect, format!("{i}.apk"))
+                    })
+                })
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .filter_map(|t| t.join().unwrap().ok())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(accepted.len() + 1, shield_core::batch::MAX_WORKERS);
+        first
+            .cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(accepted
+            .iter()
+            .all(|t| !t.cancel.load(std::sync::atomic::Ordering::SeqCst)));
+    }
+
     #[test]
     fn 更新与所有业务任务双向互斥但终态不阻塞() {
         for kind in [

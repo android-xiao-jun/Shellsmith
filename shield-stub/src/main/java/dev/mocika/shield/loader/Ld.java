@@ -160,12 +160,7 @@ public class Ld {
     }
 
     public static List<File> extractDexFiles(Context ctx) throws Exception {
-        return DexCache.load(ctx);
-    }
-
-    /** 仅供启动编排：DEX 已完整验证，运行时认证必须在原应用启动前汇合。 */
-    static List<File> prepareDexFiles(Context ctx) throws Exception {
-        return DexCache.load(ctx, false);
+        return DexCache.load(ctx, null, null, null);
     }
 
     static int extractDexDirectory(Context ctx, File directory) throws Exception {

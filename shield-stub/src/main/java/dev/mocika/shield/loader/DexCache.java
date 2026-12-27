@@ -48,11 +48,22 @@ final class DexCache {
         }
     }
 
-    static List<File> load(Context context) throws Exception {
-        return load(context, true);
+    // 同一进程的重叠文件锁会抛异常。跨进程必须从判断 .tmp 残留一直互斥到
+    // ART 打开全部 DEX，避免把加载期间短暂出现的 .flock 文件当成非法缓存。
+    static synchronized List<File> load(Context context, ClassLoader loader, Thread nativeWorker,
+                                        MemoryRuntimeProfiler startupProfiler) throws Exception {
+        try (FileOutputStream file = openLock(context)) {
+            file.getChannel().lock();
+            List<File> dexFiles = loadLocked(context, nativeWorker == null);
+            if (startupProfiler != null) startupProfiler.stage("file_dex", dexFiles.size(), 0);
+            // 常规启动仍并行准备原生库，调用方在锁外等待该任务完成。
+            if (nativeWorker != null) nativeWorker.start();
+            if (loader != null) DexInjector.inject(context, loader, dexFiles);
+            return dexFiles;
+        }
     }
 
-    static List<File> load(Context context, boolean restoreRuntime) throws Exception {
+    private static List<File> loadLocked(Context context, boolean restoreRuntime) throws Exception {
         MemoryRuntimeProfiler profiler = MemoryRuntimeProfiler.start();
         Identity identity = readIdentity(context);
         long versionCode = getVersionCode(context);
@@ -61,16 +72,28 @@ final class DexCache {
         File cacheDir = new File(baseDir, cacheName);
         if (profiler != null) profiler.stage("cache_identity", identity.count, 0);
 
-        if (cacheDir.exists()) {
-            if (validate(cacheDir, identity)) {
-                if (profiler != null) profiler.stage("cache_dex_hash", identity.count, 0);
-                if (restoreRuntime) Ld.initializeEmbeddedRuntime(context);
-                if (profiler != null) profiler.stage(restoreRuntime ? "cache_runtime" : "cache_runtime_deferred", identity.count, 0);
-                return files(cacheDir, identity.count);
-            }
-            removeInvalidCache(cacheDir);
+        if (!validate(cacheDir, identity)) {
+            if (cacheDir.exists()) removeInvalidCache(cacheDir);
+            return publish(context, identity, cacheDir);
         }
+        if (profiler != null) profiler.stage("cache_dex_hash", identity.count, 0);
+        if (restoreRuntime) Ld.initializeEmbeddedRuntime(context);
+        if (profiler != null) profiler.stage(restoreRuntime ? "cache_runtime" : "cache_runtime_deferred", identity.count, 0);
+        return files(cacheDir, identity.count);
+    }
 
+    private static FileOutputStream openLock(Context context) throws Exception {
+        // 锁文件独立于版本目录和清理范围，避免锁定的文件被删除后出现第二把锁。
+        File directory = context.getDir("mocika_locks", Context.MODE_PRIVATE);
+        File lock = new File(directory, "dex.lock");
+        if (!isDirectChild(directory, lock) || lock.length() != 0) throw new SecurityException("C13");
+        // 文件始终为空。关闭流时关联通道也会关闭并释放锁，包括从异常路径返回时。
+        return new FileOutputStream(lock);
+    }
+
+    private static List<File> publish(Context context, Identity identity, File cacheDir) throws Exception {
+        File baseDir = cacheDir.getParentFile();
+        String cacheName = cacheDir.getName();
         File temporary = new File(baseDir, cacheName + ".tmp");
         if (temporary.exists() && !deleteRecursive(temporary)) {
             throw new SecurityException("C02");
@@ -111,14 +134,17 @@ final class DexCache {
         }
     }
 
-    static void clear(Context context) throws Exception {
+    static synchronized void clear(Context context) throws Exception {
         File directory = context.getDir("app_dex", Context.MODE_PRIVATE);
         if (!isDirectChild(new File(context.getApplicationInfo().dataDir), directory)) {
             throw new SecurityException("C13");
         }
-        File[] children = directory.listFiles();
-        if (children == null) throw new SecurityException("C13");
-        for (File child : children) removeInvalidCache(child);
+        try (FileOutputStream file = openLock(context)) {
+            file.getChannel().lock();
+            File[] children = directory.listFiles();
+            if (children == null) throw new SecurityException("C13");
+            for (File child : children) removeInvalidCache(child);
+        }
     }
 
     static boolean validate(File cacheDir, Identity identity) throws Exception {

@@ -14,6 +14,26 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class ByosKeyClientTest {
+    @Test public void 首次取钥和缓存命中后异步取钥使用相同的退出诊断码() {
+        Exception denied = new SecurityException("K03_403");
+        Exception offline = new java.net.ConnectException("private-host");
+        for (Exception error : new Exception[] {denied, offline}) {
+            Exception startup = new ByosKeyClient.StartupFailure(error);
+            String expected = error == denied ? "K03_403" : "K14";
+            assertNull(startup.getCause());
+            assertEquals(expected, ByosKeyClient.startupCode(startup));
+            assertEquals(expected, ByosKeyClient.startupCode(new java.util.concurrent.ExecutionException(startup)));
+            assertNull(ByosKeyClient.startupCode(error));
+            assertNull(ByosKeyClient.startupCode(new java.util.concurrent.ExecutionException(error)));
+        }
+    }
+
+    @Test public void 其他初始化异常不触发取钥失败退出() {
+        Exception unrelated = new SecurityException("K03_403");
+        ByosKeyClient.handleStartupFailure(unrelated);
+        ByosKeyClient.handleStartupFailure(new java.util.concurrent.ExecutionException(unrelated));
+    }
+
     @Test public void 取钥诊断保留分类且不泄漏原始异常() {
         Throwable[] errors = {new java.net.UnknownHostException("private-host"),
                 new javax.net.ssl.SSLHandshakeException("private-certificate"),

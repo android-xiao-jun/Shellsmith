@@ -29,22 +29,6 @@ fn loader_error_message(code: &str, detail: impl std::fmt::Display) -> String {
     }
 }
 
-#[cfg(test)]
-mod loader_error_tests {
-    #[test]
-    fn 加载错误仅在调试构建保留细节() {
-        let text = super::loader_error_message("L10", "算法、偏移与本机路径");
-        assert_eq!(
-            text,
-            if cfg!(debug_assertions) {
-                "L10: 算法、偏移与本机路径"
-            } else {
-                "L10"
-            }
-        );
-    }
-}
-
 /// 动态注册 native 方法，使 Rust 函数名不出现在 .dynsym，切断符号可读性。
 ///
 /// # Safety
@@ -953,4 +937,20 @@ fn jni_fetch_remote_ikm(
         return Err("K01".into());
     }
     Ok(std::mem::take(&mut *key))
+}
+
+#[cfg(test)]
+mod loader_error_tests {
+    #[test]
+    fn 加载错误仅在调试构建保留细节() {
+        let text = super::loader_error_message("L10", "算法、偏移与本机路径");
+        assert_eq!(
+            text,
+            if cfg!(debug_assertions) {
+                "L10: 算法、偏移与本机路径"
+            } else {
+                "L10"
+            }
+        );
+    }
 }

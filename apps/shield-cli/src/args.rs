@@ -72,17 +72,81 @@ pub(crate) struct Cli {
     pub command: Commands,
 }
 
+#[derive(Args)]
+pub(crate) struct BatchArgs {
+    /// 可多次指定目录或 APK、AAB。
+    #[arg(short, long, required = true)]
+    pub(crate) input: Vec<PathBuf>,
+    #[arg(short, long)]
+    pub(crate) output: Option<PathBuf>,
+    #[arg(long, default_value = "App")]
+    pub(crate) project: String,
+    #[arg(long)]
+    pub(crate) recursive: bool,
+    /// 并发上限，实际值还受 CPU 和内存限制。
+    #[arg(short,long,default_value_t=2,value_parser=clap::value_parser!(u8).range(1..=4))]
+    pub(crate) jobs: u8,
+    /// 仅预览，不创建目录或启动加固。
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+    /// 为 APK 自动签名。AAB 始终需要签名。
+    #[arg(long)]
+    pub(crate) auto_sign: bool,
+    #[arg(long)]
+    pub(crate) ks: Option<PathBuf>,
+    #[arg(long)]
+    pub(crate) key_alias: Option<String>,
+    #[arg(long,default_value="jks",value_parser=["jks","pkcs12"])]
+    pub(crate) ks_type: String,
+    #[arg(long,default_value="compat",value_parser=["compat","balanced","strict"])]
+    pub(crate) profile: String,
+    /// 仅覆盖 AAB 的加固策略，其余格式沿用 --profile。
+    #[arg(long,value_parser=["compat","balanced","strict"])]
+    pub(crate) aab_profile: Option<String>,
+    #[arg(long)]
+    pub(crate) resources: Option<PathBuf>,
+    #[arg(long)]
+    pub(crate) apktool: Option<PathBuf>,
+    #[arg(long)]
+    pub(crate) apksigner: Option<PathBuf>,
+    #[arg(long)]
+    pub(crate) bundletool: Option<PathBuf>,
+    #[arg(long)]
+    pub(crate) aapt2: Option<PathBuf>,
+    /// 仅应用于 AAB。
+    #[arg(long, conflicts_with = "allow_upload_cert_binding")]
+    pub(crate) runtime_cert_sha256: Option<String>,
+    /// 仅用于本地 AAB 验证。
+    #[arg(long)]
+    pub(crate) allow_upload_cert_binding: bool,
+    #[arg(long)]
+    pub(crate) play_delivery_adapter: bool,
+    /// 仅传给 AAB 单包流程的多模块构建参数。
+    #[arg(long, requires = "xop_true_vmp_prefix")]
+    pub(crate) xop_pvm2_packer: Option<PathBuf>,
+    #[arg(long, requires = "xop_pvm2_packer")]
+    pub(crate) xop_true_vmp_prefix: Vec<String>,
+    #[arg(long,value_delimiter=',',default_value="html,json",value_parser=["html","json"])]
+    pub(crate) report: Vec<String>,
+}
+
 #[derive(Subcommand)]
 // ponytail: clap owns these values once at process start; boxing the largest
 // command would complicate every dispatch path without a measurable benefit.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Commands {
     Protect(ProtectArgs),
+    /// 扫描渠道原包，隔离输出并限制并发。
+    Batch(BatchArgs),
     /// 加固 base、条件/on-demand dynamic-feature 与各交付模式 Asset Pack，并重新签署 AAB。
     ProtectAab(ProtectAabArgs),
     /// 使用 Xop Packer 的单壳运行时保护 APK；不会再叠加 Shellsmith 壳。
     ProtectXop(ProtectXopArgs),
     Sign(SignArgs),
+    /// 只读检查 APK、AAB、SO 或 jniLibs 目录，输出 JSON。
+    InspectArtifact {
+        path: PathBuf,
+    },
     CheckApk {
         path: PathBuf,
         /// 可选 apksigner JAR；用于验证签名和读取证书。
@@ -144,11 +208,13 @@ impl Commands {
     pub(crate) fn machine_output(&self) -> bool {
         match self {
             Self::Protect(args) => args.json,
+            Self::Batch(_) => false,
             Self::ProtectAab(args) => args.json,
             Self::ProtectXop(args) => args.json,
             Self::ProtectIos(args) => args.json,
             Self::Sign(args) => args.json,
-            Self::CheckApk { .. }
+            Self::InspectArtifact { .. }
+            | Self::CheckApk { .. }
             | Self::CheckAab { .. }
             | Self::CheckIos { .. }
             | Self::CheckKeystore { .. }
@@ -407,6 +473,9 @@ pub(crate) struct ProtectArgs {
     /// 最终分发签名证书 SHA-256；省略时绑定输入 APK 证书。
     #[arg(long)]
     pub runtime_cert_sha256: Option<String>,
+    /// 要求输入 APK 的证书与自动签名所用证书一致。
+    #[arg(long, conflicts_with = "runtime_cert_sha256")]
+    pub expected_output_cert_sha256: Option<String>,
     #[command(flatten)]
     pub runtime_ui: RuntimeUiArgs,
     /// 明确排除不需要且不受支持的 ABI（逗号分隔），仅对本次任务有效。
@@ -621,6 +690,23 @@ mod ios_config_tests {
 #[cfg(test)]
 mod byos_tests {
     use super::*;
+
+    #[test]
+    fn 批处理输入证书核对不能被分发证书覆盖() {
+        let cert = "AB".repeat(32);
+        let args = [
+            "shield",
+            "protect",
+            "--expected-output-cert-sha256",
+            cert.as_str(),
+        ];
+        assert!(Cli::try_parse_from(args).is_ok());
+        assert!(Cli::try_parse_from(
+            args.into_iter()
+                .chain(["--runtime-cert-sha256", cert.as_str()])
+        )
+        .is_err());
+    }
 
     #[test]
     fn byos_arguments_are_paired_and_secrets_are_not_persisted() {

@@ -9,10 +9,10 @@ android {
     ndkVersion = System.getenv("MOCIKA_SMOKE_NDK_VERSION") ?: "25.2.9519653"
 
     defaultConfig {
-        applicationId = "dev.mocika.shield.smoke"
+        applicationId = providers.gradleProperty("fixtureApplicationId").getOrElse("dev.mocika.shield.smoke")
         minSdk = 19
         targetSdk = 35
-        versionCode = 1
+        versionCode = providers.gradleProperty("fixtureVersionCode").getOrElse("1").toInt()
         versionName = "1.0"
         buildConfigField("boolean", "DEX_SEPARATION_ONLY", "false")
         javaCompileOptions {

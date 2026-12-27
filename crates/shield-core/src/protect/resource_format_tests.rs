@@ -257,6 +257,28 @@ fn 重编后恢复原资源名称和内容但保留新的壳条目() {
     );
     let original_bytes = fs::read(&original).unwrap();
 
+    // 旧路径先恢复再改资源名称，普通路径直接合并对齐。两者必须得到相同的资源。
+    let fused = dir.path().join("fused.apk");
+    crate::zipalign::align_with_resources(
+        &rebuilt,
+        &fused,
+        crate::zipalign::NativeLibraryPackaging::Store,
+        Some(&original),
+    )
+    .unwrap();
+    assert_eq!(
+        super::resource_format::verify_original_resources(&original, &fused).unwrap(),
+        2
+    );
+    assert!(crate::zipalign::verify_apk_alignment(&fused)
+        .unwrap()
+        .is_empty());
+    assert!(read_entry(&fused, "res/drawable/readable_name.png").is_none());
+    assert_eq!(read_entry(&fused, "classes.dex").unwrap(), b"stub dex");
+    assert_eq!(
+        read_entry(&fused, "AndroidManifest.xml").unwrap(),
+        b"protected manifest"
+    );
     assert_eq!(restore_original_resources(&original, &rebuilt).unwrap(), 2);
 
     assert_eq!(fs::read(&original).unwrap(), original_bytes);

@@ -2,6 +2,8 @@
 
 ## GUI 用法（推荐）
 
+查看[工作台与交付验证](workspace.md)，了解项目渠道、批量任务、产物分析和历史结果对比。
+
 从 [Releases](https://github.com/kairowan/Shellsmith/releases/latest) 下载对应平台的安装包，安装后直接使用。
 
 > **macOS 首次打开（未签名版本）**

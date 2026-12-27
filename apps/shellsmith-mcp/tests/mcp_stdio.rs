@@ -2320,6 +2320,7 @@ fn reads_reports_and_rejects_non_json() {
             "build": {"id": "test"},
             "output_sha256": "abc",
             "methods": [1, 2, 3],
+            "metrics": {"verified_methods": 2},
             "dexes": [{"name": "classes.dex"}],
             "native_vmp": null
         }))
@@ -2334,6 +2335,10 @@ fn reads_reports_and_rejects_non_json() {
     );
     assert_eq!(summary["isError"], false, "{summary}");
     assert_eq!(summary["structuredContent"]["methods"], 3);
+    assert_eq!(
+        summary["structuredContent"]["metrics"]["verified_methods"],
+        2
+    );
     assert_eq!(summary["structuredContent"]["schema_version"], 2);
 
     let full = client.call(

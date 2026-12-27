@@ -87,6 +87,10 @@ pub(crate) fn restore_original_resources(original_apk: &Path, rebuilt_apk: &Path
 
     let original_resources = resource_index(&mut original)?;
     if original_resources.is_empty() {
+        anyhow::ensure!(
+            resource_index(&mut rebuilt)?.is_empty(),
+            "重编 APK 增加了额外资源"
+        );
         return Ok(0);
     }
 
@@ -158,7 +162,7 @@ pub(crate) fn verify_original_resources(
     Ok(expected.len())
 }
 
-fn is_resource_entry(name: &str) -> bool {
+pub(crate) fn is_resource_entry(name: &str) -> bool {
     name == "resources.arsc" || name.starts_with("res/")
 }
 
@@ -168,11 +172,11 @@ fn resource_index<R: std::io::Read + std::io::Seek>(
     let mut index = Vec::new();
     for position in 0..archive.len() {
         let entry = archive
-            .by_index(position)
+            .by_index_data(position)
             .with_context(|| format!("读取 APK 资源索引失败：index={position}"))?;
-        let name = entry.name()?.into_owned();
+        let name = entry.name()?;
         if is_resource_entry(&name) {
-            index.push((name, entry.size(), entry.crc32()));
+            index.push((name.into_owned(), entry.size(), entry.crc32()));
         }
     }
     index.sort();

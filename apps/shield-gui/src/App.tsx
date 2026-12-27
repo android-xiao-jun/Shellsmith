@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { FolderKey, Info, LoaderCircle, PencilLine, Settings, ShieldCheck } from "lucide-react";
+import { FolderKey, Layers, Info, LoaderCircle, PencilLine, Settings, ShieldCheck } from "lucide-react";
 import { Toaster } from "sonner";
 import { AppSidebarHeader, UpdateBanner } from "@/components/app/common";
 import { UpdateDialog } from "@/components/app/update-dialog";
@@ -32,7 +32,9 @@ import { IosProtectPage } from "@/pages/ios-protect-page";
 import { SettingsPage } from "@/pages/settings-page";
 import { SignPage } from "@/pages/sign-page";
 
-type Page = "protect" | "sign" | "certificates" | "settings" | "about";
+import { WorkspacePage } from "@/pages/workspace-page";
+
+type Page = "workspace" | "protect" | "sign" | "certificates" | "settings" | "about";
 
 export function App() {
   const [page, setPage] = useState<Page>("protect");
@@ -51,11 +53,19 @@ export function App() {
   const certificatesState = useCertificatesState();
   const { updateInfo, setUpdateInfo, updateDialogOpen, setUpdateDialogOpen } = useAutoUpdateNotice();
   const { buildInfo, runtimeInfoLoaded, runtimeInfoRefreshing, refreshRuntimeInfo } = useRuntimeInfo();
-  const [runningTasks, setRunningTasks] = useState<Partial<Record<TaskKind, boolean>>>({});
+  const [activeTasks, setActiveTasks] = useState<Record<string, TaskKind>>({});
+  const runningTasks: Partial<Record<TaskKind, boolean>> = {};
+  for (const kind of Object.values(activeTasks)) runningTasks[kind] = true;
 
   useEffect(() => {
     const unlisten = onTauriEvent<TaskSnapshot>("task-state", (task) => {
-      setRunningTasks((current) => ({ ...current, [task.kind]: task.status === "running" }));
+      setActiveTasks((current) => {
+        if (task.status === "running" && current[task.task_id] === task.kind) return current;
+        const next = { ...current };
+        if (task.status === "running") next[task.task_id] = task.kind;
+        else delete next[task.task_id];
+        return next;
+      });
     });
     return () => { void unlisten.then((fn) => fn()); };
   }, []);
@@ -64,6 +74,7 @@ export function App() {
 
   const primaryNavItems = [
     { key: "protect" as const, icon: ShieldCheck, label: t(locale, "navProtect") },
+    { key: "workspace" as const, icon: Layers, label: locale === "zh" ? "工作台" : "Workspace" },
     { key: "sign" as const, icon: PencilLine, label: t(locale, "navSign") },
     { key: "certificates" as const, icon: FolderKey, label: t(locale, "navCertificates") },
   ];
@@ -150,6 +161,7 @@ export function App() {
             />
           )}
           <div className="scrollbar-none min-h-0 flex-1 overflow-auto">
+            <WorkspacePage active={page === "workspace"} locale={locale} />
             <div className={page === "protect" ? undefined : "hidden"} aria-hidden={page !== "protect"}>
               <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-3 px-6 pt-6 sm:px-8 lg:px-10">
                 <div className="inline-flex rounded-xl border bg-muted/40 p-1" role="tablist" aria-label={t(locale, "targetSystem")}>

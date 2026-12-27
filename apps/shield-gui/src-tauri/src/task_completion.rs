@@ -32,6 +32,7 @@ pub(crate) fn finish_task(
             .as_ref()
             .err()
             .and_then(|error| error.pvm2_failure.clone()),
+        result.as_ref().err().and_then(history_failure_code),
     )? {
         window
             .state::<crate::application_sharing::SharingState>()
@@ -117,6 +118,11 @@ pub(crate) fn certificate_result<T>(
     result.map_err(|error| error.message)
 }
 
+fn history_failure_code(error: &ExecutionFailure) -> Option<shield_core::diagnostic::FailureCode> {
+    // 取消时诊断码只是占位值，保留历史里的实际中断阶段。
+    (!error.cancelled).then_some(error.diagnostic.code)
+}
+
 fn is_executed_failure(error: &ExecutionFailure) -> bool {
     error.executed && !error.cancelled
 }
@@ -145,9 +151,29 @@ pub(crate) fn certificate_outcome<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::is_executed_failure;
+    use super::{history_failure_code, is_executed_failure};
     use crate::failure_diagnostic::ExecutionFailure;
     use shield_core::diagnostic::{Diagnostic, FailureCode};
+
+    #[test]
+    fn 取消不写入失败码但保留预检和运行失败() {
+        let cancelled = ExecutionFailure::from_shield(shield_core::ShieldError::Cancelled);
+        let preflight = ExecutionFailure::preflight(
+            "ABI 不支持".into(),
+            Diagnostic::new(FailureCode::UnsupportedAbi),
+        );
+        let runtime = ExecutionFailure::from("执行失败".to_string());
+        assert_eq!(history_failure_code(&cancelled), None);
+        assert_eq!(history_failure_code(&ExecutionFailure::cancelled()), None);
+        assert_eq!(
+            history_failure_code(&preflight),
+            Some(FailureCode::UnsupportedAbi)
+        );
+        assert_eq!(
+            history_failure_code(&runtime),
+            Some(runtime.diagnostic.code)
+        );
+    }
 
     #[test]
     fn 只有实际执行失败才进入统计与报告通道() {

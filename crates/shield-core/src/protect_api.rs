@@ -7,9 +7,7 @@ use std::sync::{
     Arc,
 };
 
-use crate::apk_inspect::{
-    check_apk, extract_apk_cert_fingerprint, normalize_fingerprint, ApkCheckOutcome,
-};
+use crate::apk_inspect::{inspect_with_java, normalize_fingerprint, ApkCheckOutcome};
 use crate::diagnostic::{Diagnostic, FailureCode, ToolName};
 use crate::error::ShieldError;
 use crate::fusion_contract::FusionPlan;
@@ -30,8 +28,8 @@ use crate::protect::{
 use crate::protection_policy::{AiResistance, ProtectionPolicy, ProtectionProfile};
 use crate::utils::is_json_mode;
 use crate::utils::{
-    create_temp_dir, ensure_java_runtime, find_apksigner, find_apktool, find_runtime_resources,
-    human_size, no_window_command, print_step, print_success,
+    apk_java_command, create_temp_dir, ensure_java_runtime, find_apksigner, find_apktool,
+    find_runtime_resources, human_size, print_step, print_success,
 };
 use std::process::Stdio;
 
@@ -480,11 +478,11 @@ fn protect_apk_inner(
     print_step("检查工具");
     print_success("所有工具就绪");
 
-    let apk_check = check_apk(&opts.input, Some(&apksigner)).map_err(ShieldError::from)?;
+    let (apk_check, certificate) =
+        inspect_with_java(&opts.input, Some(&apksigner), Some(&java)).map_err(ShieldError::from)?;
     validate_apk_eligibility(&apk_check).map_err(preflight)?;
     validate_exclusions(&apk_check.native_abis, &opts.excluded_abis).map_err(preflight)?;
-    let input_signature =
-        extract_apk_cert_fingerprint(&opts.input, Some(&apksigner)).map_err(ShieldError::from)?;
+    let input_signature = certificate.map_err(ShieldError::from)?;
     let signature =
         resolve_runtime_certificate(&input_signature, opts.runtime_cert_fingerprint.as_deref())
             .map_err(preflight)?;
@@ -1198,7 +1196,9 @@ fn protect_apk_inner(
     )
     .map_err(|err| diagnosed(err, FailureCode::ApkRepackFailed))?;
 
-    if !matches!(opts.protection_profile, ProtectionProfile::Strict) {
+    // 只有界面资源改名需要先落盘原资源；普通包在最终对齐时一次写入。
+    let keep_resources = !matches!(opts.protection_profile, ProtectionProfile::Strict);
+    if keep_resources && opts.runtime_ui.obfuscate_resource_names {
         let restored_resources = restore_original_resources(&opts.input, &opts.output)
             .map_err(|err| diagnosed(err, FailureCode::ApkRepackFailed))?;
         if restored_resources > 0 {
@@ -1230,9 +1230,6 @@ fn protect_apk_inner(
     };
 
     let ui_resource_index = if opts.runtime_ui.obfuscate_resource_names {
-        if resource_transform.is_none() {
-            verify_original_resources(&opts.input, &opts.output).map_err(ShieldError::from)?;
-        }
         let message = crate::runtime_ui::rewrite_resource_names(
             &java,
             ui_packer.as_deref().unwrap(),
@@ -1249,26 +1246,20 @@ fn protect_apk_inner(
         None
     };
 
-    let input_size = fs::metadata(&opts.input)
-        .map_err(anyhow::Error::from)
-        .map_err(ShieldError::from)?
-        .len();
-    let output_size = fs::metadata(&opts.output)
-        .map_err(anyhow::Error::from)
-        .map_err(ShieldError::from)?
-        .len();
-    let ratio = 100.0 * output_size as f64 / input_size as f64;
-    print_success(&format!(
-        "APK重打包完成: {} -> {} ({:.1}%)",
-        human_size(input_size),
-        human_size(output_size),
-        ratio
-    ));
-
     emit_progress(&on_progress, &cancel, ProgressStep::AlignApk, "对齐APK数据")?;
     print_step("对齐APK数据");
-    align_apk_with_native_packaging(&opts.output, native_library_packaging(native_lib_policy))
-        .map_err(|err| diagnosed(err, FailureCode::AlignmentFailed))?;
+    let packaging = native_library_packaging(native_lib_policy);
+    if keep_resources && ui_resource_index.is_none() {
+        crate::zipalign::align_with_resources(
+            &opts.output,
+            &opts.output,
+            packaging,
+            Some(&opts.input),
+        )
+    } else {
+        align_apk_with_native_packaging(&opts.output, packaging)
+    }
+    .map_err(|err| diagnosed(err, FailureCode::AlignmentFailed))?;
     if let Some(report) = resource_transform.as_ref() {
         crate::protect::xop_pvm2::verify_resource_transform(&opts.input, &opts.output, report)
             .map_err(|err| diagnosed(err, FailureCode::AlignmentFailed))?;
@@ -1291,6 +1282,21 @@ fn protect_apk_inner(
             .map_err(ShieldError::from)?;
     }
     print_success("APK数据对齐完成");
+    let input_size = fs::metadata(&opts.input)
+        .map_err(anyhow::Error::from)
+        .map_err(ShieldError::from)?
+        .len();
+    let output_size = fs::metadata(&opts.output)
+        .map_err(anyhow::Error::from)
+        .map_err(ShieldError::from)?
+        .len();
+    let ratio = 100.0 * output_size as f64 / input_size as f64;
+    print_success(&format!(
+        "APK重打包完成: {} -> {} ({:.1}%)",
+        human_size(input_size),
+        human_size(output_size),
+        ratio
+    ));
     if let Some(report) = method_report.as_mut() {
         report
             .bind(&opts.output, false)
@@ -1615,7 +1621,7 @@ fn run_apktool_command(
     args: &[&str],
     fallback: FailureCode,
 ) -> anyhow::Result<String> {
-    let output = no_window_command(java)
+    let output = apk_java_command(java)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

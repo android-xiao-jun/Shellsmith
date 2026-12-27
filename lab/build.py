@@ -7,6 +7,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import time
 import zipfile
 
 from catalog import DATA, ROOT, MIB, digest, fetch, reserve
@@ -31,7 +32,8 @@ def build_reason(output):
                            ("unbound prefix", "清单命名空间"),
                            ("incompatible with attribute version", "清单整数格式"),
                            ("attribute once", "清单自定义属性"),
-                           ("failed processing manifest", "清单重打包")):
+                           ("failed processing manifest", "清单重打包"),
+                           ("缺少界面保护工具", "构建工具缺失"), ("Sugar ORM 模型索引", "数据库模型索引")):
         if marker in output:
             return reason
     return "构建命令失败"
@@ -90,6 +92,12 @@ def inspect(apk, row):
                 flutter=any(n.endswith("/libflutter.so") for n in files))
 
 
+def protect(baseline, unsigned, *, env=None):
+    run(CLI, "protect", "--input", baseline, "--output", unsigned, "--resources", RES,
+        "--apktool", BUNDLE / "lib/apktool.jar", "--apksigner", SIGNER,
+        "--profile", "compat", "--json", timeout=600, env=env)
+
+
 def build(row, dest, result):
     result["stage"] = "下载"
     original = fetch(row)
@@ -113,12 +121,14 @@ def build(row, dest, result):
                 "XDG_CACHE_HOME": str(home / "cache")}
     with tempfile.TemporaryDirectory(dir=dest) as tmp:
         unsigned = Path(tmp) / "unsigned.apk"
-        run(CLI, "protect", "--input", baseline, "--output", unsigned, "--resources", RES,
-            "--apktool", BUNDLE / "lib/apktool.jar", "--apksigner", SIGNER,
-            "--profile", "compat", "--json", timeout=600, env=isolated)
+        started = time.monotonic()
+        protect(baseline, unsigned, env=isolated)
+        result["protect_ms"] = round(1000 * (time.monotonic() - started))
         result["stage"] = "产物验证"
+        started = time.monotonic()
         if sign(unsigned, final) != test_cert:
             raise ValueError("对照签名不一致")
+        result["sign_verify_ms"] = round(1000 * (time.monotonic() - started))
     # apksigner 的警告可能先写入标准输出，CLI 在最后一行返回检查结果。
     output = run(CLI, "check-apk", final, "--apksigner", SIGNER, env=isolated)
     status = json.loads(output.strip().rpartition("\n")[2])

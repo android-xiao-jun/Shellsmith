@@ -5,8 +5,8 @@ use std::process::Stdio;
 use tempfile::{NamedTempFile, TempDir};
 
 use crate::diagnostic::{Diagnostic, FailureCode, ToolName};
-use crate::utils::{find_java, no_window_command, staging_parent};
-use crate::zipalign::align_apk;
+use crate::utils::{apk_java_command, find_java, staging_parent};
+use crate::zipalign::prepare_signing_input;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeystoreType {
@@ -160,9 +160,7 @@ fn sign_apk_with_java(
 
     let aligned_input = password_dir.path().join("aligned.apk");
     on_progress(SigningProgressStep::Align).map_err(anyhow::Error::msg)?;
-    fs::copy(&opts.apk_path, &aligned_input)
-        .with_context(|| format!("复制待签名 APK 到临时目录失败: {}", opts.apk_path.display()))?;
-    align_apk(&aligned_input)
+    prepare_signing_input(&opts.apk_path, &aligned_input)
         .context("内置 APK 对齐失败")
         .map_err(|err| {
             Diagnostic::from_error(&err)
@@ -204,7 +202,7 @@ fn sign_apk_with_java(
     ];
 
     on_progress(SigningProgressStep::Sign).map_err(anyhow::Error::msg)?;
-    let output = no_window_command(java)
+    let output = apk_java_command(java)
         .args(&cmd_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

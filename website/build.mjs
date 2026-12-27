@@ -21,7 +21,7 @@ export const slug = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}\p{M}_\-\s
 // ponytail: 文档数量有限，导航在这里明确分组；文档增加时只补路径，不另存一份正文。
 export const groups = [
   ['开始使用', [
-    ['docs/README.md', '文档概览'], ['docs/usage.md', '使用指南'], ['docs/mcp.md', 'MCP 接入'],
+    ['docs/README.md', '文档概览'], ['docs/usage.md', '使用指南'], ['docs/workspace.md', '工作台与交付验证'], ['docs/mcp.md', 'MCP 接入'],
     ['docs/ops/troubleshooting.md', '常见问题与排障'],
   ]],
   ['保护与授权', [

@@ -78,6 +78,18 @@ pub fn no_window_command<S: AsRef<OsStr>>(prog: S) -> Command {
     cmd
 }
 
+/// Apktool 和 apksigner 进程存活很短。仅缩小初始堆，保留 JVM 自动扩展和用户配置。
+pub(crate) fn apk_java_command(java: &Path) -> Command {
+    let mut cmd = no_window_command(java);
+    let configured = ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
+    if !configured {
+        cmd.arg("-Xms16m");
+    }
+    cmd
+}
+
 #[allow(dead_code)]
 pub fn check_tool(name: &str) -> Result<()> {
     which::which(name).with_context(|| format!("未找到工具: {}", name))?;
