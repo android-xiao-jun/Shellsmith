@@ -99,6 +99,7 @@ pub(crate) async fn protect_ios_project(
         status,
         result.as_ref().err().cloned(),
         None,
+        None,
     );
     result
 }
@@ -157,6 +158,7 @@ pub(crate) async fn prepare_ios_sdk(
         &task_id,
         status,
         result.as_ref().err().cloned(),
+        None,
         None,
     );
     result

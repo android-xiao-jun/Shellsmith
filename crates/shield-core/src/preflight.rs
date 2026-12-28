@@ -1,4 +1,4 @@
-use crate::{check_apk, extract_apk_cert_fingerprint, normalize_fingerprint};
+use crate::{apk_inspect::check_apk_with_certificate, normalize_fingerprint};
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::Path;
@@ -59,7 +59,7 @@ struct ArchiveFacts {
 }
 
 pub fn preflight_apk(path: &Path, options: PreflightOptions<'_>) -> Result<PreflightReport> {
-    let outcome = check_apk(path, options.apksigner_path)?;
+    let (outcome, certificate) = check_apk_with_certificate(path, options.apksigner_path)?;
     let archive = inspect_archive(path)?;
     let mut checks = evaluate_archive(
         &archive,
@@ -71,7 +71,7 @@ pub fn preflight_apk(path: &Path, options: PreflightOptions<'_>) -> Result<Prefl
 
     if outcome.is_signed {
         if let Some(expected) = options.expected_output_cert_fingerprint {
-            match extract_apk_cert_fingerprint(path, options.apksigner_path) {
+            match certificate {
                 Ok(actual) if normalize_fingerprint(&actual) == normalize_fingerprint(expected) => {
                     checks.push(check("certificate", PreflightSeverity::Ready, None));
                 }

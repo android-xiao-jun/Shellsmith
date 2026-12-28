@@ -114,7 +114,7 @@ exec /opt/Shellsmith/bin/shellsmith-mcp --allow-root "$HOME/projects"
 | `shellsmith_protect_ios` | 异步 | 在独立工作副本中接入 iOS 保护并归档导出 |
 | `shellsmith_sign_apk` | 异步 | 按 v1/v2/v3/v4 签名 APK |
 | `shellsmith_install_apks` | 异步 | 用 bundletool 把 APKS 安装到连接的测试设备 |
-| `shellsmith_read_report` | 同步 | 读取 `*.protection.json`，支持 `summary` / `full` |
+| `shellsmith_read_report` | 同步 | 读取 `*.protection.json`，支持 `summary` / `full`，摘要保留原报告 metrics，旧版缺失时为空 |
 | `shellsmith_job_status` | 同步 | 返回状态、进度、最近日志和结果 |
 | `shellsmith_job_result` | 同步 | 仅返回已结束任务的结果 |
 | `shellsmith_job_cancel` | 同步 | 取消任务并终止 CLI 子进程 |

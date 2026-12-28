@@ -363,6 +363,7 @@ pub(crate) async fn install_update(
                 TaskStatus::Failed,
                 Some(error.clone()),
                 None,
+                None,
             );
             Err(error)
         }

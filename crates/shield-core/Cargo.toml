@@ -1,6 +1,6 @@
 [package]
 name = "shield-core"
-version = "1.12.2"
+version = "1.13.0"
 edition = "2021"
 authors = ["MocikaDev"]
 license = "MIT OR Apache-2.0"
@@ -12,6 +12,7 @@ anyhow = "1.0"
 thiserror = "2.0"
 log = "0.4"
 walkdir = "2.5"
+sysinfo = { version = "0.33.1", default-features = false, features = ["system", "disk"] }
 quick-xml = "0.41"
 same-file = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
@@ -34,6 +35,7 @@ base64 = "0.23"
 ring = "0.17"
 url = "2"
 rusqlite = { version = "0.41", features = ["bundled"] }
+goblin = { version = "0.10", default-features = false, features = ["std", "elf32", "elf64", "endian_fd"] }
 
 [dev-dependencies]
 zeroize = "1"

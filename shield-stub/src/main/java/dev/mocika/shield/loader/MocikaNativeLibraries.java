@@ -358,7 +358,7 @@ public final class MocikaNativeLibraries {
         String tableHash = sha256Hex(table).substring(0, 16);
         File cacheRoot = context.getDir("mocika_native", Context.MODE_PRIVATE);
         File root = new File(cacheRoot, "mn-" + getVersionCode(context) + "-" + abi + "-" + tableHash);
-        if (!root.isDirectory() && !root.mkdirs()) throw new SecurityException("N52");
+        if (!root.mkdirs() && !root.isDirectory()) throw new SecurityException("N52");
         Map<String, String> previous = readManifest(root);
         if (profiler != null) profiler.stage("so_cache_index", names.length, 0);
         Map<String, String> digests = cachedDigests(root, names, previous);

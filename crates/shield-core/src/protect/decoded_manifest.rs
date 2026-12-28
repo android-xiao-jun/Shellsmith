@@ -191,9 +191,79 @@ pub(crate) fn prepare(dir: &Path, resolve: impl FnOnce() -> Result<String>) -> R
     Ok(())
 }
 
+/// 只读取应用级的模型包名，组件元数据和资源引用都不能作为模型前缀。
+pub(crate) fn sugar_domain(xml: &str) -> Result<Option<String>> {
+    if !xml.contains("DOMAIN_PACKAGE_NAME") {
+        return Ok(None);
+    }
+    let mut reader = Reader::from_str(xml);
+    let mut depth = 0;
+    let mut application = false;
+    let mut domain = None;
+    let mut database = false;
+    loop {
+        let event = reader.read_event()?;
+        match &event {
+            Event::Start(tag) | Event::Empty(tag) => {
+                if depth == 1 {
+                    application = tag.name().as_ref() == b"application";
+                } else if depth == 2 && application && tag.name().as_ref() == b"meta-data" {
+                    let attrs = attributes(tag)?;
+                    let get = |key: &str| {
+                        attrs
+                            .iter()
+                            .find(|(k, _)| k == key)
+                            .map(|(_, v)| v.as_str())
+                    };
+                    match get("android:name") {
+                        Some("DATABASE") => database = true,
+                        Some("DOMAIN_PACKAGE_NAME") => {
+                            domain = get("android:value").map(str::to_owned)
+                        }
+                        _ => {}
+                    }
+                }
+                if matches!(event, Event::Start(_)) {
+                    depth += 1;
+                }
+            }
+            Event::End(_) => depth -= 1,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(domain.filter(|s| {
+        database
+            && s.split('.').all(|part| {
+                !part.is_empty()
+                    && !part.as_bytes()[0].is_ascii_digit()
+                    && part.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
+            })
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 只为应用声明的模型包创建索引() {
+        let xml = r#"<manifest><application><meta-data android:name="DATABASE" android:value="a.db"/>
+            <meta-data android:name="DOMAIN_PACKAGE_NAME" android:value="example.orm"/>
+            <activity><meta-data android:name="DOMAIN_PACKAGE_NAME" android:value="other"/></activity>
+            </application></manifest>"#;
+        assert_eq!(sugar_domain(xml).unwrap().as_deref(), Some("example.orm"));
+        for invalid in ["@string/models", "", "example..db", "2bad", "app/foo"] {
+            assert_eq!(
+                sugar_domain(&xml.replace("example.orm", invalid)).unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            sugar_domain(&xml.replace("DATABASE", "other")).unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn 只改属性前缀和功能版本数字() {

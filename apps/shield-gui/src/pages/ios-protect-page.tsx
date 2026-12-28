@@ -64,6 +64,7 @@ export function IosProtectPage({ active, locale }: { active: boolean; locale: Lo
   const checks = useMemo(() => [
     ...(inspection?.checks ?? []),
     ...(report?.checks ?? []),
+    ...(report?.archive_verification?.checks ?? []),
   ].filter((check, index, items) => items.findIndex((item) => item.code === check.code && item.message === check.message) === index), [inspection, report]);
   const buildBlocked = !inspection?.xcode.available || inspection.checks.some((check) => check.severity === "blocked" && check.code !== "xcode");
   const strictEndpoint = appAttestEndpoint.trim();
@@ -74,6 +75,7 @@ export function IosProtectPage({ active, locale }: { active: boolean; locale: Lo
     const path = await openFileDialog("Xcode", ["xcodeproj", "xcworkspace"]);
     if (!path) return;
     setProject(path);
+    setScheme(""); setTeamId(""); setBundleIds("");
     setInspection(null);
     setReport(null);
     setError("");
@@ -87,7 +89,8 @@ export function IosProtectPage({ active, locale }: { active: boolean; locale: Lo
       const result = await api.checkIosProject(project, scheme.trim() || null);
       setInspection(result);
       if (!scheme && result.schemes.length === 1) setScheme(result.schemes[0]);
-      const app = result.targets.find((target) => target.product_type === "com.apple.product-type.application") ?? result.targets[0];
+      const apps = result.targets.filter((target) => target.product_type === "com.apple.product-type.application");
+      const app = apps.find(target => target.name === scheme.trim()) ?? (apps.length === 1 ? apps[0] : undefined);
       if (app?.team_id && !teamId) setTeamId(app.team_id);
       if (app?.bundle_id && !bundleIds) setBundleIds(app.bundle_id);
     } catch (reason) {
@@ -118,8 +121,8 @@ export function IosProtectPage({ active, locale }: { active: boolean; locale: Lo
     }
   }
 
-  async function start() {
-    if (!formReady || buildBlocked || running) return;
+  async function start(dryRun = false) {
+    if (!formReady || (!dryRun && buildBlocked) || running) return;
     setRunning(true);
     setReport(null);
     setError("");
@@ -140,12 +143,12 @@ export function IosProtectPage({ active, locale }: { active: boolean; locale: Lo
         appAttestEndpoint: profile === "strict" ? (appAttestEndpoint.trim() || null) : null,
         exportOptions: exportOptions || null,
         exportMethod,
-        allowProvisioningUpdates,
-        dryRun: false,
+        allowProvisioningUpdates: !dryRun && allowProvisioningUpdates,
+        dryRun,
       });
       setReport(result);
       setInspection(result.inspection);
-      notifySuccess(t(locale, "iosProtectCompleted"));
+      notifySuccess(dryRun ? (locale === "zh" ? "预览已生成，未执行归档" : "Preview ready, no archive created") : t(locale, "iosProtectCompleted"));
     } catch (reason) {
       const message = String(reason);
       setError(message);
@@ -182,7 +185,7 @@ export function IosProtectPage({ active, locale }: { active: boolean; locale: Lo
             <Panel title={t(locale, "iosProject") }>
               <PathChooser value={project} placeholder={t(locale, "iosProjectNotSelected")} button={t(locale, "chooseIosProject")} disabled={running} onChoose={() => void chooseProject()} />
               <div className="mt-4 grid gap-4 sm:grid-cols-2">
-                <Field label="Scheme"><TextInput value={scheme} disabled={running} onChange={(event) => setScheme(event.target.value)} placeholder="App" /></Field>
+                <Field label="Scheme"><TextInput value={scheme} disabled={running} onChange={(event) => {setScheme(event.target.value); setReport(null); setInspection(null); setTeamId(""); setBundleIds("");}} list="ios-schemes" placeholder="App" /></Field>
                 <Field label={t(locale, "iosConfiguration")}><TextInput value={configuration} disabled={running} onChange={(event) => setConfiguration(event.target.value)} /></Field>
                 <Field label="Apple Team ID"><TextInput value={teamId} disabled={running} onChange={(event) => setTeamId(event.target.value.toUpperCase())} placeholder="ABCDE12345" maxLength={10} /></Field>
                 <Field label="Bundle ID"><TextInput value={bundleIds} disabled={running} onChange={(event) => setBundleIds(event.target.value)} placeholder="com.example.app" /></Field>
@@ -197,6 +200,11 @@ export function IosProtectPage({ active, locale }: { active: boolean; locale: Lo
             {inspection && !inspection.xcode.available && <StatusMessage kind="warning">{t(locale, "iosXcodeRequired")} {inspection.xcode.diagnostic}</StatusMessage>}
             {step && running && <StatusMessage kind="info">{t(locale, "currentStep")}：{step}</StatusMessage>}
             {error && <StatusMessage kind="error">{error}</StatusMessage>}
+            {inspection && <div className="space-y-2 rounded-xl border p-3 text-xs">
+              <datalist id="ios-schemes">{inspection.schemes.map(s => <option key={s} value={s} />)}</datalist>
+              {inspection.targets.map((target,i) => <p key={i} className="break-all">{target.name} · {target.bundle_id || target.product_type} · iOS {target.deployment_target || "—"}</p>)}
+              {report?.archive_verification && <p>Archive · {report.archive_verification.executable} · freeRASP {report.archive_verification.talsec_framework_present ? "✓" : "—"} · Privacy Manifest {report.archive_verification.privacy_manifest_present ? "✓" : "—"}</p>}
+            </div>}
             {report?.ipa && <StatusMessage kind="success" action={<AppButton size="sm" variant="secondary" onClick={() => void api.showInFolder(report.ipa!)}><FolderOpen className="h-4 w-4" />{t(locale, "showInFolder")}</AppButton>}>{t(locale, "iosProtectCompleted")}</StatusMessage>}
           </div>
 
@@ -247,6 +255,7 @@ export function IosProtectPage({ active, locale }: { active: boolean; locale: Lo
             <Panel title={t(locale, "saveLocation")}>
               <PathChooser value={output} placeholder={t(locale, "directoryNotSelected")} button={t(locale, "chooseDirectory")} disabled={running} onChoose={async () => { const value = await openDirectoryDialog(output || undefined); if (value) setOutput(value); }} />
             </Panel>
+            <AppButton variant="secondary" className="w-full" disabled={!formReady || running} onClick={() => void start(true)}>{locale === "zh" ? "预览工程变更" : "Preview project changes"}</AppButton>
             <AppButton className="w-full" disabled={!formReady || buildBlocked || running} onClick={() => void start()}><Play className="h-4 w-4" />{t(locale, "startIosProtect")}</AppButton>
           </aside>
         </div>

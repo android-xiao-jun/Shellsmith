@@ -640,6 +640,16 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn archive_requires_one_main_app_before_signature_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("Products/Applications");
+        fs::create_dir_all(apps.join("Demo.app")).unwrap();
+        fs::create_dir_all(apps.join("Other.app")).unwrap();
+        let err = verify_archive(dir.path(), None, false, "TEST", &[]).unwrap_err();
+        assert!(err.to_string().contains("多个主 .app"));
+    }
+
+    #[test]
     fn validates_minimal_ipa_shape() {
         let temp = tempfile::NamedTempFile::new().unwrap();
         {

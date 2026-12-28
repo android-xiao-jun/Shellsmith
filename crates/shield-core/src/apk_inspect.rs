@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::diagnostic::{Diagnostic, FailureCode, ToolName};
 use crate::keytool::keytool_command;
-use crate::utils::{find_apksigner, find_java, find_keytool, no_window_command};
+use crate::utils::{apk_java_command, find_apksigner, find_java, find_keytool};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApkCheckOutcome {
@@ -16,6 +16,22 @@ pub struct ApkCheckOutcome {
 }
 
 pub fn check_apk(path: &Path, apksigner_path: Option<&Path>) -> Result<ApkCheckOutcome> {
+    Ok(check_apk_with_certificate(path, apksigner_path)?.0)
+}
+
+/// 签名状态和指纹来自同一次校验。多签名 APK 可能验证通过，但没有唯一指纹。
+pub fn check_apk_with_certificate(
+    path: &Path,
+    apksigner_path: Option<&Path>,
+) -> Result<(ApkCheckOutcome, Result<String>)> {
+    inspect_with_java(path, apksigner_path, None)
+}
+
+pub(crate) fn inspect_with_java(
+    path: &Path,
+    apksigner_path: Option<&Path>,
+    java: Option<&Path>,
+) -> Result<(ApkCheckOutcome, Result<String>)> {
     let file = fs::File::open(path)
         .map_err(|err| anyhow::anyhow!("{}", classify_apk_open_error(path, &err)))?;
     let mut archive = zip::ZipArchive::new(file)
@@ -24,20 +40,15 @@ pub fn check_apk(path: &Path, apksigner_path: Option<&Path>) -> Result<ApkCheckO
     let mut already_protected = false;
     let mut native_abis = Vec::new();
     for i in 0..archive.len() {
-        let mut entry = match archive.by_index(i) {
+        let entry = match archive.by_index_data(i) {
             Ok(entry) => entry,
             Err(_) => continue,
         };
 
         let name = match entry.name() {
-            Ok(name) => name.into_owned(),
+            Ok(name) => name,
             Err(_) => continue,
         };
-        if name == "classes.dex" && !already_protected {
-            let entry_size = entry.size();
-            already_protected = contains_valid_mshd_block(&mut entry, entry_size)
-                .context("读取 classes.dex 失败")?;
-        }
         // Xop 使用 assets/protector 目录保存壳载荷。即使没有 MSHD trailer，
         // 也必须拒绝把它再次交给 Shellsmith，避免形成两套 Application/Loader。
         if is_known_protection_marker(&name) {
@@ -51,24 +62,51 @@ pub fn check_apk(path: &Path, apksigner_path: Option<&Path>) -> Result<ApkCheckO
                 native_abis.push(abi.to_string());
             }
         }
+        if name == "classes.dex" && !already_protected {
+            let mut entry = archive.by_index(i).context("打开 classes.dex 失败")?;
+            let entry_size = entry.size();
+            already_protected = contains_valid_mshd_block(&mut entry, entry_size)
+                .context("读取 classes.dex 失败")?;
+        }
     }
     native_abis.sort();
 
-    Ok(ApkCheckOutcome {
-        already_protected,
-        is_signed: check_apk_signed(path, apksigner_path)?,
-        native_abis,
-    })
+    let signer = apksigner_path
+        .map(Path::to_owned)
+        .or_else(|| find_apksigner().ok());
+    let verification = if let Some(signer) = signer {
+        let java = match java {
+            Some(java) => java.to_owned(),
+            None => find_java()?,
+        };
+        verify_certificate(&java, &signer, path).context("执行 apksigner verify 失败")
+    } else {
+        Err(anyhow::anyhow!("提取 APK 签名证书需要 apksigner.jar"))
+    };
+    // 缺少工具时只为检查界面保留原有的格式提示。实际构建仍必须取得验签成功的唯一指纹。
+    let is_signed = match &verification {
+        Ok(output) => output.status.success(),
+        Err(_) => has_signature_marker(path),
+    };
+    let fingerprint = verification.and_then(verified_fingerprint);
+    Ok((
+        ApkCheckOutcome {
+            already_protected,
+            is_signed,
+            native_abis,
+        },
+        fingerprint,
+    ))
 }
 
-fn is_known_protection_marker(name: &str) -> bool {
+pub(crate) fn is_known_protection_marker(name: &str) -> bool {
     matches!(
         name,
         "assets/protector/config.json" | "assets/protector/dexes.zip" | "assets/protector/code.bin"
     )
 }
 
-fn contains_valid_mshd_block(reader: &mut impl Read, total_size: u64) -> Result<bool> {
+pub(crate) fn contains_valid_mshd_block(reader: &mut impl Read, total_size: u64) -> Result<bool> {
     const MSHD_HEADER_LEN: usize = 8;
     const OVERLAP_LEN: usize = MSHD_HEADER_LEN - 1;
     const BUFFER_LEN: usize = 64 * 1024;
@@ -156,17 +194,21 @@ pub fn extract_apk_cert_fingerprint(
         None => find_apksigner().context("提取 APK 签名证书需要 apksigner.jar")?,
     };
     let java = find_java().context("提取 APK 签名证书需要 Java")?;
-    let output = no_window_command(&java)
-        .args([
-            "-jar",
-            signer.to_str().unwrap_or(""),
-            "verify",
-            "--print-certs",
-            apk_path.to_str().unwrap_or(""),
-        ])
-        .output()
-        .context("执行 apksigner verify 失败")?;
+    let output =
+        verify_certificate(&java, &signer, apk_path).context("执行 apksigner verify 失败")?;
+    verified_fingerprint(output)
+}
 
+fn verify_certificate(java: &Path, signer: &Path, apk: &Path) -> io::Result<std::process::Output> {
+    apk_java_command(java)
+        .arg("-jar")
+        .arg(signer)
+        .args(["verify", "--print-certs"])
+        .arg(apk)
+        .output()
+}
+
+fn verified_fingerprint(output: std::process::Output) -> Result<String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -251,37 +293,19 @@ pub fn normalize_fingerprint(fp: &str) -> String {
     fp.to_uppercase().replace([':', ' '], "")
 }
 
-fn check_apk_signed(apk_path: &Path, apksigner_path: Option<&Path>) -> Result<bool> {
-    let signer = apksigner_path
-        .map(Path::to_path_buf)
-        .or_else(|| find_apksigner().ok());
-    if let Some(signer) = signer {
-        let java = find_java()?;
-        if let Ok(status) = no_window_command(&java)
-            .args([
-                "-jar",
-                signer.to_str().unwrap_or(""),
-                "verify",
-                apk_path.to_str().unwrap_or(""),
-            ])
-            .status()
-        {
-            return Ok(status.success());
-        }
-    }
-
+fn has_signature_marker(apk_path: &Path) -> bool {
     if has_v2_v3_signature(apk_path) {
-        return Ok(true);
+        return true;
     }
 
     let Ok(file) = fs::File::open(apk_path) else {
-        return Ok(false);
+        return false;
     };
-    let Ok(mut archive) = zip::ZipArchive::new(file) else {
-        return Ok(false);
+    let Ok(archive) = zip::ZipArchive::new(file) else {
+        return false;
     };
     for i in 0..archive.len() {
-        let Ok(entry) = archive.by_index(i) else {
+        let Ok(entry) = archive.by_index_data(i) else {
             continue;
         };
         let name = match entry.name() {
@@ -291,10 +315,10 @@ fn check_apk_signed(apk_path: &Path, apksigner_path: Option<&Path>) -> Result<bo
         if name.starts_with("META-INF/")
             && (name.ends_with(".RSA") || name.ends_with(".DSA") || name.ends_with(".EC"))
         {
-            return Ok(true);
+            return true;
         }
     }
-    Ok(false)
+    false
 }
 
 fn has_v2_v3_signature(apk_path: &Path) -> bool {
@@ -374,6 +398,43 @@ mod tests {
     };
     use std::io::{self, Cursor};
     use std::path::Path;
+
+    #[cfg(unix)]
+    #[test]
+    fn 验签和读取指纹共用一次调用且失败不采信输出() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let apk = dir.path().join("含 空格.apk");
+        let java = dir.path().join("java");
+        let calls = dir.path().join("java.calls");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&apk).unwrap());
+        zip.start_file(
+            "META-INF/TEST.RSA",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.finish().unwrap();
+        fs::write(&java, r#"#!/bin/sh
+if [ "$1" = "-Xms16m" ]; then shift; fi
+echo "$3 $4" >> "$0.calls"
+echo 'Signer #1 certificate SHA-256 digest: 1111111111111111111111111111111111111111111111111111111111111111'
+test "$2" = "valid.jar" && test -f "$5"
+"#).unwrap();
+        fs::set_permissions(&java, fs::Permissions::from_mode(0o700)).unwrap();
+        let inspect =
+            |jar: &str| super::inspect_with_java(&apk, Some(Path::new(jar)), Some(&java)).unwrap();
+        let (check, fingerprint) = inspect("valid.jar");
+        assert!(check.is_signed);
+        assert_eq!(fingerprint.unwrap(), "1".repeat(64));
+        assert_eq!(
+            fs::read_to_string(&calls).unwrap(),
+            "verify --print-certs\n"
+        );
+        let (check, fingerprint) = inspect("invalid.jar");
+        assert!(!check.is_signed);
+        assert!(fingerprint.is_err());
+    }
 
     #[test]
     fn parse_sha256_from_keytool_returns_normalized_hex() {

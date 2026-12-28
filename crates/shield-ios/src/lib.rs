@@ -408,6 +408,71 @@ where
     }
 
     if options.dry_run {
+        if let Some(target) = inspection.primary_application_target() {
+            checks.push(IosCheck::ready(
+                "preview_target",
+                format!(
+                    "在独立副本中处理应用 {}（{}），其他 target 不直接接入",
+                    target.name,
+                    target.bundle_id.as_deref().unwrap_or("未解析包名")
+                ),
+            ));
+        } else if inspection
+            .targets
+            .iter()
+            .filter(|t| t.is_application())
+            .count()
+            > 1
+        {
+            anyhow::bail!("存在多个应用，请指定能唯一定位应用的 Scheme");
+        } else {
+            checks.push(IosCheck::warning(
+                "preview_target",
+                "静态检查未能确认应用目标，归档前必须使用 Xcode 验证",
+                None,
+            ));
+        }
+        let config = &options.config;
+        let mut planned = vec![
+            "创建工程副本",
+            "解析 Swift Package",
+            "Archive、导出与签名验证",
+        ];
+        if config.confidential_enabled()
+            || config.protection.profile.uses_rasp()
+            || config.protected_resources.is_some()
+        {
+            planned.insert(1, "在应用工程接入 ShellsmithRuntime 并更新入口");
+            checks.push(IosCheck::ready(
+                "preview_entry",
+                format!(
+                    "入口文件 {}",
+                    config
+                        .project
+                        .entrypoint
+                        .as_deref()
+                        .and_then(Path::file_name)
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("构建时自动识别")
+                ),
+            ));
+        }
+        if config.protection.profile.uses_rasp() {
+            checks.push(IosCheck::ready(
+                "preview_sdk",
+                format!("计划校验并安装本地 freeRASP {FREERASP_IOS_VERSION}"),
+            ));
+        }
+        if config.confidential_enabled() {
+            planned.insert(2, "接入 Swift Confidential 并验证依赖锁");
+        }
+        if config.protected_resources.is_some() {
+            planned.insert(2, "注册资源授权组并更新资源");
+        }
+        checks.push(IosCheck::ready(
+            "preview_changes",
+            format!("仅预览，未执行：{}", planned.join(" → ")),
+        ));
         return Ok(IosProtectionReport {
             schema_version: IOS_REPORT_SCHEMA_VERSION,
             profile: options.config.protection.profile,

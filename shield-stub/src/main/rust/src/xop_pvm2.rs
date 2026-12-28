@@ -67,9 +67,12 @@ impl Gate {
         if self.policy == 0 || self.policy == 3 {
             return false;
         }
-        if self.checked.map_or(true, |last| {
-            now.duration_since(last) >= Duration::from_secs(5)
-        }) {
+        // API 19 共用此源码，须兼容 Rust 1.77.2。
+        let due = match self.checked {
+            Some(last) => now.duration_since(last) >= Duration::from_secs(5),
+            None => true,
+        };
+        if due {
             return self.observe(check(), now);
         }
         true

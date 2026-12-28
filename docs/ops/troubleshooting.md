@@ -144,9 +144,13 @@ adb logcat | grep -E "AndroidRuntime|ax|lx|rx|e[1-4]"
 
 提交 issue 前请脱敏包名、业务类名、用户信息和内部路径。
 
+## Sugar ORM 首次启动提示缺表
+
+Sugar ORM 1.5 会枚举已安装 APK 中的类名。应用在清单中声明了 DATABASE 和有效的 DOMAIN_PACKAGE_NAME 时，打包器会识别该版本的模型枚举方法，从原始 DEX 生成对应包下的类名索引。模型筛选、建表和升级仍由应用执行。请使用配套的打包器 JAR 和 Java 17 或更高版本。模型包名使用资源引用、模型被改名或扫描方法发生变化时，需在应用中显式注册模型或调整构建配置。已有数据库的迁移问题仍需单独检查。
+
 ## 原应用的组件工厂没有收到回调
 
-Android 9 及以上的标准 APK 和 AAB 路径会把原 `android:appComponentFactory` 类名保存在 `dev.mocika.shield.ORIGINAL_COMPONENT_FACTORY`，由运行时委托原工厂创建 Application、Activity、Provider、Receiver 和 Service。未声明工厂的应用不增加此入口。标准模式保留系统类加载器，依赖自定义 `instantiateClassLoader` 的应用需要单独评估。
+Android 9 及以上的标准 APK 和 AAB 路径会把原 `android:appComponentFactory` 类名保存在 `dev.mocika.shield.ORIGINAL_COMPONENT_FACTORY`，由运行时委托原工厂创建 Application、Activity、Provider、Receiver 和 Service。工厂属性填入资源引用时按未提供类名处理，标准模式不增加此入口。标准模式保留系统类加载器，依赖自定义 `instantiateClassLoader` 的应用需要单独评估。
 
 若提示当前运行时不能委托原工厂，请一起更新工具和匹配的资源包。自行构建时按所用模式执行 `make build-stub`、`make build-byos` 或 `make build-byos-play`。旧资源遇到有工厂的输入会中止构建。复核时还应对照未加固版本的组件日志，检查主进程和独立进程的实际回调。
 

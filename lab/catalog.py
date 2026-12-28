@@ -11,8 +11,12 @@ import tempfile
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ["LAB_DATA"]).resolve()
 MIB = 1 << 20
-MIRRORS = ("https://ftp.fau.de/fdroid/repo", "https://f-droid.org/repo",
-           "https://f-droid.org/archive")
+MIRRORS = (
+    "https://ftp.fau.de/fdroid/repo",
+    "https://mirrors.tuna.tsinghua.edu.cn/fdroid/repo",
+    "https://f-droid.org/repo",
+    "https://f-droid.org/archive",
+)
 PACKAGE = re.compile(r"[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+")
 
 

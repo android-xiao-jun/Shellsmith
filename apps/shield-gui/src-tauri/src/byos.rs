@@ -128,12 +128,48 @@ fn resolve_input(
 }
 
 fn save(store: &CertificateStoreState, input: ProfileInput) -> Result<Profile, String> {
-    let saved = resolve_input(store, input)?;
+    // 编辑名称也会复用旧凭据，不能覆盖并发轮换或恢复已删除的记录。
+    let previous = input
+        .id
+        .as_deref()
+        .map(|id| revision(store, id))
+        .transpose()?;
+    persist(store, resolve_input(store, input)?, previous.as_deref())
+}
+
+fn revision(store: &CertificateStoreState, id: &str) -> Result<String, String> {
+    store
+        .open()?
+        .query_row(
+            "SELECT value FROM app_state WHERE key=?1",
+            [record_key(id)?],
+            |row| row.get(0),
+        )
+        .map_err(|_| "原配置不存在，请刷新".into())
+}
+
+fn persist(
+    store: &CertificateStoreState,
+    saved: SavedProfile,
+    expected: Option<&str>,
+) -> Result<Profile, String> {
     validate(&saved)?;
     let mut conn = store.open()?;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| "保存 BYOS 配置失败")?;
+    if let Some(previous) = expected {
+        let current: String = tx
+            .query_row(
+                "SELECT value FROM app_state WHERE key=?1",
+                [record_key(&saved.profile.id)?],
+                |row| row.get(0),
+            )
+            .map_err(|_| "原配置已删除")?;
+        if previous != current {
+            return Err("配置在验证期间已更新，请重新检查".into());
+        }
+    }
     let count: i64 = tx
         .query_row(
             "SELECT count(*) FROM app_state WHERE key LIKE 'byos_profile:%'",
@@ -214,11 +250,44 @@ pub(crate) fn select_byos_profile(
 }
 
 #[tauri::command]
-pub(crate) fn save_byos_profile(
+pub(crate) async fn save_byos_profile(
     store: tauri::State<'_, CertificateStoreState>,
     input: ProfileInput,
 ) -> Result<Profile, String> {
-    save(&store, input)
+    // 轮换时先用新凭据探测原服务，验证通过后在同一事务内核对旧记录并替换。
+    let Some(id) = input.id.as_deref() else {
+        return save(&store, input);
+    };
+    if input.api_key.as_ref().is_none_or(String::is_empty) {
+        return save(&store, input);
+    }
+    let previous = revision(&store, id)?;
+    let saved = resolve_input(&store, input)?;
+    validate(&saved)?;
+    let auth = saved.profile.auth_mode.parse().map_err(str::to_owned)?;
+    let (saved, code) = tauri::async_runtime::spawn_blocking(move || {
+        let check =
+            shield_core::check_byos_connection(&saved.profile.endpoint, &saved.api_key, auth)
+                .map_err(|e| e.to_string())?;
+        Ok::<_, String>((saved, check.code))
+    })
+    .await
+    .map_err(|_| "轮换验证中断")??;
+    finish_rotation(&store, saved, &previous, code)
+}
+
+fn finish_rotation(
+    store: &CertificateStoreState,
+    saved: SavedProfile,
+    previous: &str,
+    code: &str,
+) -> Result<Profile, String> {
+    if code != "ok" {
+        return Err(format!(
+            "新凭据未通过授权和协议检查（{code}），原配置保持不变"
+        ));
+    }
+    persist(store, saved, Some(previous))
 }
 
 #[tauri::command]
@@ -259,6 +328,56 @@ fn delete(store: &CertificateStoreState, id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn 轮换失败回滚并拒绝并发覆盖和删除后复活() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            CertificateStoreState::new(dir.path().join("shield.db"), dir.path().join("keystores"));
+        store
+            .open()
+            .unwrap()
+            .execute_batch("CREATE TABLE app_state(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+            .unwrap();
+        let draft = |id, key: &str| ProfileInput {
+            id,
+            name: "测试".into(),
+            endpoint: "https://keys.example".into(),
+            auth_mode: "device_approval".into(),
+            runtime_cert: None,
+            api_key: Some(key.into()),
+        };
+        let id = save(&store, draft(None, "initial-test-key")).unwrap().id;
+        let prev = revision(&store, &id).unwrap();
+        let rotate = |code| {
+            finish_rotation(
+                &store,
+                resolve_input(&store, draft(Some(id.clone()), "second-test-key")).unwrap(),
+                &prev,
+                code,
+            )
+        };
+        for code in [
+            "unauthorized",
+            "timeout",
+            "network",
+            "protocol",
+            "unavailable",
+        ] {
+            assert!(rotate(code).is_err());
+            assert_eq!(prev, revision(&store, &id).unwrap());
+        }
+        let pending_edit = resolve_input(&store, draft(Some(id.clone()), "")).unwrap();
+        rotate("ok").unwrap();
+        assert!(persist(&store, pending_edit, Some(&prev)).is_err());
+        assert_eq!(load(&store, &id).unwrap().api_key, "second-test-key");
+        assert!(rotate("ok").is_err());
+        let late = resolve_input(&store, draft(Some(id.clone()), "third-test-key")).unwrap();
+        let expected = revision(&store, &id).unwrap();
+        delete(&store, &id).unwrap();
+        assert!(finish_rotation(&store, late, &expected, "ok").is_err());
+        assert!(load(&store, &id).is_err());
+    }
+
     #[test]
     fn profiles_encrypt_secrets_retain_blank_keys_and_reject_corruption() {
         let dir = tempfile::tempdir().unwrap();

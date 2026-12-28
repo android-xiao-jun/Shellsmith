@@ -73,7 +73,8 @@ pub(crate) fn modify_manifest(
     let orig_app = extract_xml_attr(app_tag, "android:name")
         .unwrap_or_else(|| "android.app.Application".to_string());
     let mut orig_component_factory = extract_xml_attr(app_tag, "android:appComponentFactory")
-        .filter(|name| !name.is_empty() && name != "@null");
+        // Android 以 getNonResourceString 读取工厂。资源引用不能作为相对类名补包名。
+        .filter(|name| !name.is_empty() && !name.starts_with(['@', '?']));
     if let Some(name) = &mut orig_component_factory {
         let factory = stub_component_factory.context(
             "原应用声明了 appComponentFactory，当前运行时不能委托原工厂，请更新配套的运行时资源包",
@@ -534,6 +535,8 @@ mod tests {
                 if accepted {
                     assert_eq!(result.matches("android.permission.INTERNET").count(), 1);
                     assert!(result.contains("dev.mocika.shield.BYOS"));
+                    assert!(!result.contains("ByosRecoveryActivity"));
+                    assert!(!result.contains(":shellsmith_recovery"));
                     assert_eq!(
                         result.contains("com.android.vending"),
                         auth == crate::ByosAuth::PlayIntegrity
@@ -799,6 +802,38 @@ mod tests {
         let result = fs::read_to_string(path).unwrap();
         assert!(!result.contains("appComponentFactory"));
         assert!(!result.contains("ORIGINAL_COMPONENT_FACTORY"));
+    }
+
+    #[test]
+    fn 工厂资源引用不作为类名委托() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("AndroidManifest.xml");
+        for value in ["@string/app_name", "@0x7f010023", "?attr/factory", "@null"] {
+            for memory in [false, true] {
+                fs::write(
+                    &path,
+                    format!(
+                        r#"<manifest package="a.b"><application android:label="@string/app_name" android:appComponentFactory="{value}"/></manifest>"#
+                    ),
+                )
+                .unwrap();
+                modify_manifest(
+                    dir.path(),
+                    "msk.App",
+                    Some("msk.Factory"),
+                    memory,
+                    EnvironmentPolicy::Compatible,
+                )
+                .unwrap();
+                let xml = fs::read_to_string(&path).unwrap();
+                assert!(xml.contains(r#"android:label="@string/app_name""#));
+                assert!(!xml.contains("ORIGINAL_COMPONENT_FACTORY"));
+                assert_eq!(xml.contains("android:appComponentFactory="), memory);
+                if memory {
+                    assert!(xml.contains(r#"android:appComponentFactory="msk.Factory""#));
+                }
+            }
+        }
     }
 
     #[test]

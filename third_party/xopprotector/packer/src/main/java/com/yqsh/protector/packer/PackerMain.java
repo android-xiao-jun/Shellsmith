@@ -205,11 +205,18 @@ public class PackerMain {
             System.exit(1);
         }
         try {
+            if ("sugar-model-index".equals(args[0])) {
+                if (args.length != 4 || !"--dex-dir".equals(args[1])) {
+                    throw new IllegalArgumentException("缺少 DEX 目录或模型包名");
+                }
+                System.out.println("SUGAR_MODEL_INDEX=" + ClassIndexRewriter.sugar(Path.of(args[2]), args[3]));
+                return;
+            }
             if ("therouter-scan-transform".equals(args[0])) {
                 if (args.length != 3 || !"--dex-dir".equals(args[1])) {
                     throw new IllegalArgumentException("therouter-scan-transform 需要 --dex-dir <目录>");
                 }
-                System.out.println("THEROUTER_SCAN_REWRITTEN=" + TheRouterScanRewriter.rewrite(Path.of(args[2])));
+                System.out.println("THEROUTER_SCAN_REWRITTEN=" + ClassIndexRewriter.router(Path.of(args[2])));
                 return;
             }
             if ("ui-transform".equals(args[0]) || "resource-name-transform".equals(args[0])) {

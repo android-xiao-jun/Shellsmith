@@ -26,8 +26,7 @@ final class MemoryRuntimeCoordinator {
         if (payload.required) DexCache.clear(context);
         if (!usesMemory(android.os.Build.VERSION.SDK_INT)) {
             if (payload.required) throw new SecurityException("R16");
-            List<File> dexFiles = Ld.extractDexFiles(context);
-            DexInjector.inject(context, defaultLoader, dexFiles);
+            DexCache.load(context, defaultLoader, null, null);
             return defaultLoader;
         }
         MemoryRuntimeProfiler profiler = MemoryRuntimeProfiler.start();
@@ -48,8 +47,7 @@ final class MemoryRuntimeCoordinator {
         if (mode == RecoveryStateMachine.Mode.MEMORY) {
             loader = MemoryPayloadLoader.create(context, defaultLoader, profiler);
         } else {
-            List<File> dexFiles = Ld.extractDexFiles(context);
-            DexInjector.inject(context, defaultLoader, dexFiles);
+            List<File> dexFiles = DexCache.load(context, defaultLoader, null, null);
             loader = defaultLoader;
             if (profiler != null) profiler.stage("file_fallback", dexFiles.size(), 0);
         }

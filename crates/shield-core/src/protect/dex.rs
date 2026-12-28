@@ -5,6 +5,40 @@ use std::path::Path;
 use crate::protect::cache_identity::{self, CacheIdentity};
 use crate::utils::{human_size, print_success};
 
+pub(crate) fn prepare_sugar_models(
+    java: &Path,
+    packer: Option<&Path>,
+    apk_dir: &Path,
+) -> Result<()> {
+    let xml = fs::read_to_string(apk_dir.join("AndroidManifest.xml"))?;
+    let Some(domain) = super::decoded_manifest::sugar_domain(&xml)? else {
+        return Ok(());
+    };
+    let tool = match packer {
+        Some(path) => path.to_owned(),
+        None => crate::utils::find_ui_packer()?,
+    };
+    let output = crate::utils::no_window_command(java)
+        .arg("-jar")
+        .arg(tool)
+        .args(["sugar-model-index", "--dex-dir"])
+        .arg(apk_dir)
+        .arg(domain)
+        .output()
+        .context("启动 Sugar ORM 模型索引失败")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "生成 Sugar ORM 模型索引失败：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    match String::from_utf8_lossy(&output.stdout).trim() {
+        "SUGAR_MODEL_INDEX=1" => print_success("已为 Sugar ORM 建立应用模型索引"),
+        "SUGAR_MODEL_INDEX=0" => {}
+        _ => anyhow::bail!("Sugar ORM 模型索引返回异常"),
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare_therouter_scan(java: &Path, packer: &Path, apk_dir: &Path) -> Result<bool> {
     let registry = crate::dex_packer::route_scanner::scan_therouter_registry(apk_dir)?;
     if registry.is_empty() || registry.asm_registered || registry.holder.is_some() {

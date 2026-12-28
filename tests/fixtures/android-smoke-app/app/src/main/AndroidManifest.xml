@@ -17,7 +17,7 @@
         </activity>
         <provider
             android:name="dev.mocika.shield.smoke.SmokeProvider"
-            android:authorities="dev.mocika.shield.smoke.provider"
+            android:authorities="${applicationId}.provider"
             android:exported="false" />
         <receiver
             android:name="dev.mocika.shield.smoke.SmokeReceiver"

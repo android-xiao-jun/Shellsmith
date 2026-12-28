@@ -496,6 +496,13 @@ fn initialize_schema(conn: &Connection) -> Result<(), String> {
             last_verify_status TEXT NOT NULL DEFAULT 'unknown',
             last_verify_message TEXT
         );
+        CREATE TABLE IF NOT EXISTS workflow_progress (
+            id TEXT PRIMARY KEY, status TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS workflow_history (
+            id TEXT PRIMARY KEY, started INTEGER NOT NULL, summary TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS workflow_time ON workflow_history(started DESC, id);
         CREATE TABLE IF NOT EXISTS app_state (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL

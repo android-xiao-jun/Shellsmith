@@ -47,7 +47,7 @@ public final class MocikaAssets {
         long update = new File(context.getApplicationInfo().sourceDir).lastModified();
         File root = new File(context.getDir("mocika_assets", Context.MODE_PRIVATE),
                 "ma-" + Long.toHexString(update));
-        if (!root.isDirectory() && !root.mkdirs()) {
+        if (!root.mkdirs() && !root.isDirectory()) {
             throw new IOException("cannot create PAS2 cache");
         }
         materializedRoot = root;

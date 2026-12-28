@@ -1,10 +1,11 @@
+use crate::protect::resource_format::is_resource_entry;
 use anyhow::{Context, Result};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
+use zip::{CompressionMethod, DateTime, ZipWriter};
 
 const DEFAULT_ALIGNMENT: u16 = 4;
 const SHARED_LIB_ALIGNMENT: u16 = 16 * 1024;
@@ -46,12 +47,11 @@ fn is_directory_name(name: &str) -> bool {
 
 fn build_file_options<R: Read + ?Sized>(
     file: &zip::read::ZipFile<'_, R>,
-    alignment: u16,
+    name: &str,
     native_packaging: NativeLibraryPackaging,
 ) -> Result<SimpleFileOptions> {
-    let name = file.name()?.into_owned();
     let compression =
-        if native_packaging == NativeLibraryPackaging::Store && is_native_library(&name) {
+        if native_packaging == NativeLibraryPackaging::Store && is_native_library(name) {
             CompressionMethod::Stored
         } else {
             file.compression()
@@ -63,7 +63,7 @@ fn build_file_options<R: Read + ?Sized>(
                 .filter(DateTime::is_valid)
                 .unwrap_or_else(DateTime::default_for_write),
         )
-        .with_alignment(alignment);
+        .with_alignment(required_alignment(name));
 
     if file.compressed_size().max(file.size()) > u32::MAX as u64 {
         options = options.large_file(true);
@@ -77,34 +77,57 @@ fn build_file_options<R: Read + ?Sized>(
 }
 
 pub fn verify_apk_alignment(path: &Path) -> Result<Vec<AlignmentIssue>> {
-    let file =
-        fs::File::open(path).with_context(|| format!("打开 APK 失败: {}", path.display()))?;
-    let mut archive = ZipArchive::new(file)
-        .with_context(|| format!("解析 APK ZIP 结构失败: {}", path.display()))?;
-    let mut issues = Vec::new();
+    Ok(inspect_layout(path, false)?.0)
+}
 
+// 对齐、SO 存储策略共用一次遍历。直接签名时额外读到每个条目末尾，保留解压和 CRC 校验。
+fn inspect_layout(
+    path: &Path,
+    verify_contents: bool,
+) -> Result<(Vec<AlignmentIssue>, Vec<String>)> {
+    let mut archive = crate::protection_report::checked_archive(path)?;
+    let mut issues = Vec::new();
+    let mut compressed = Vec::new();
     for i in 0..archive.len() {
-        let file = archive
+        let mut file = archive
             .by_index(i)
             .with_context(|| format!("读取 ZIP 条目失败: index={i}"))?;
-        let name = file.name()?.into_owned();
-        if file.is_dir() || is_directory_name(&name) {
+        if file.is_dir() {
             continue;
         }
-
-        let required = required_alignment(&name) as u64;
-        let data_start = file.data_start().context("ZIP 条目缺少数据偏移")?;
-        let actual = data_start % required;
+        let name = file.name()?;
+        let required = u64::from(required_alignment(&name));
+        let actual = file.data_start().context("ZIP 条目缺少数据偏移")? % required;
+        if is_native_library(&name) && file.compression() != CompressionMethod::Stored {
+            compressed.push(name.to_string());
+        }
         if actual != 0 {
             issues.push(AlignmentIssue {
-                name,
+                name: name.into_owned(),
                 required,
                 actual,
             });
         }
+        if verify_contents {
+            let expected = file.size();
+            let n = io::copy(&mut file, &mut io::sink()).context("待签名 ZIP 条目校验失败")?;
+            anyhow::ensure!(n == expected, "待签名 ZIP 条目长度不符");
+        }
     }
+    Ok((issues, compressed))
+}
 
-    Ok(issues)
+pub(crate) fn prepare_signing_input(path: &Path, snapshot: &Path) -> Result<()> {
+    if !verify_apk_alignment(path)?.is_empty() {
+        return align_into(path, snapshot, NativeLibraryPackaging::Preserve);
+    }
+    // 签名程序只读取独立快照。已对齐的包无需再解压后重新压缩，快照仍须复核布局和内容。
+    fs::copy(path, snapshot).context("暂存已对齐 APK 失败")?;
+    anyhow::ensure!(
+        inspect_layout(snapshot, true)?.0.is_empty(),
+        "暂存 APK 对齐发生变化"
+    );
+    Ok(())
 }
 
 pub fn align_apk(path: &Path) -> Result<()> {
@@ -115,30 +138,34 @@ pub(crate) fn align_apk_with_native_packaging(
     path: &Path,
     native_packaging: NativeLibraryPackaging,
 ) -> Result<()> {
-    let parent = path
-        .parent()
-        .with_context(|| format!("无法确定 APK 父目录: {}", path.display()))?;
+    align_into(path, path, native_packaging)
+}
+
+// 未对齐的输入直接生成已对齐副本。
+pub(crate) fn align_into(
+    path: &Path,
+    destination: &Path,
+    native_packaging: NativeLibraryPackaging,
+) -> Result<()> {
+    align_with_resources(path, destination, native_packaging, None)
+}
+
+pub(crate) fn align_with_resources(
+    path: &Path,
+    destination: &Path,
+    native_packaging: NativeLibraryPackaging,
+    original: Option<&Path>,
+) -> Result<()> {
+    let parent = destination.parent().context("无法确定对齐输出目录")?;
     let mut temp = NamedTempFile::new_in(parent)
         .with_context(|| format!("创建临时对齐文件失败: {}", parent.display()))?;
 
-    rewrite_aligned(path, temp.as_file_mut(), native_packaging)?;
+    rewrite_aligned(path, temp.as_file_mut(), native_packaging, original)?;
     temp.as_file_mut()
         .flush()
         .context("刷新对齐后的 APK 失败")?;
-    if path.exists() {
-        fs::remove_file(path).with_context(|| format!("删除旧 APK 失败: {}", path.display()))?;
-    }
-
-    temp.persist(path).map_err(|e| {
-        anyhow::anyhow!(
-            "替换对齐后的 APK 失败: {} -> {}: {}",
-            e.file.path().display(),
-            path.display(),
-            e.error
-        )
-    })?;
-
-    let issues = verify_apk_alignment(path).context("校验 APK 对齐结果失败")?;
+    let (issues, compressed) =
+        inspect_layout(temp.path(), false).context("校验 APK 对齐结果失败")?;
     if !issues.is_empty() {
         anyhow::bail!(
             "APK 对齐结果校验失败，仍存在未对齐条目：{}",
@@ -146,41 +173,21 @@ pub(crate) fn align_apk_with_native_packaging(
         );
     }
 
-    if native_packaging == NativeLibraryPackaging::Store {
-        let compressed = find_compressed_native_libraries(path)?;
-        if !compressed.is_empty() {
-            anyhow::bail!(
-                "Native 库打包与 extractNativeLibs=false 不一致，仍存在压缩条目：{}",
-                compressed
-                    .into_iter()
-                    .take(5)
-                    .collect::<Vec<_>>()
-                    .join("；")
-            );
-        }
+    if native_packaging == NativeLibraryPackaging::Store && !compressed.is_empty() {
+        anyhow::bail!(
+            "Native 库打包与 extractNativeLibs=false 不一致，仍存在压缩条目：{}",
+            compressed
+                .into_iter()
+                .take(5)
+                .collect::<Vec<_>>()
+                .join("；")
+        );
     }
 
+    temp.persist(destination)
+        .map_err(|e| e.error)
+        .context("提交已验证的对齐文件失败")?;
     Ok(())
-}
-
-pub(crate) fn find_compressed_native_libraries(path: &Path) -> Result<Vec<String>> {
-    let file =
-        fs::File::open(path).with_context(|| format!("打开 APK 失败: {}", path.display()))?;
-    let mut archive = ZipArchive::new(file)
-        .with_context(|| format!("解析 APK ZIP 结构失败: {}", path.display()))?;
-    let mut compressed = Vec::new();
-
-    for index in 0..archive.len() {
-        let entry = archive
-            .by_index(index)
-            .with_context(|| format!("读取 ZIP 条目失败: index={index}"))?;
-        let name = entry.name()?.into_owned();
-        if is_native_library(&name) && entry.compression() != CompressionMethod::Stored {
-            compressed.push(name);
-        }
-    }
-
-    Ok(compressed)
 }
 
 fn format_alignment_issues(issues: &[AlignmentIssue]) -> String {
@@ -206,11 +213,25 @@ fn rewrite_aligned(
     path: &Path,
     output: &mut fs::File,
     native_packaging: NativeLibraryPackaging,
+    original: Option<&Path>,
 ) -> Result<()> {
-    let input =
-        fs::File::open(path).with_context(|| format!("打开 APK 失败: {}", path.display()))?;
-    let mut archive = ZipArchive::new(input)
-        .with_context(|| format!("解析 APK ZIP 结构失败: {}", path.display()))?;
+    let mut archive = crate::protection_report::checked_archive(path)?;
+    let mut source = original
+        .map(crate::protection_report::checked_archive)
+        .transpose()?;
+    // 只有原包包含资源时才替换重编条目，保持无资源包原来的校验语义。
+    if let Some(zip) = source.as_ref() {
+        let mut has_resources = false;
+        for name in zip.file_names() {
+            if is_resource_entry(&name?) {
+                has_resources = true;
+                break;
+            }
+        }
+        if !has_resources {
+            source = None;
+        }
+    }
 
     let mut writer = ZipWriter::new(io::BufWriter::new(output));
     // zip 9 移除了 raw ZIP64 注释 API；标准归档注释仍按原字节保留。
@@ -220,34 +241,46 @@ fn rewrite_aligned(
 
     let mut buffer = vec![0u8; 64 * 1024];
 
-    for i in 0..archive.len() {
-        let mut file = archive
-            .by_index(i)
-            .with_context(|| format!("读取 ZIP 条目失败: index={i}"))?;
-        let name = file.name()?.into_owned();
-        let alignment = required_alignment(&name);
-        let options = build_file_options(&file, alignment, native_packaging)?;
-
-        if file.is_dir() || is_directory_name(&name) {
-            writer
-                .add_directory(name, options)
-                .context("写入目录条目失败")?;
-            continue;
-        }
-
-        writer.start_file(name, options).context("写入文件头失败")?;
-        loop {
-            let read = file.read(&mut buffer).context("读取 ZIP 条目数据失败")?;
-            if read == 0 {
-                break;
+    let replace = source.is_some();
+    for (zip, resources) in
+        std::iter::once((&mut archive, false)).chain(source.iter_mut().map(|z| (z, true)))
+    {
+        for i in 0..zip.len() {
+            let entry = zip.by_index_data(i)?;
+            let name = entry.name()?;
+            if replace && is_resource_entry(&name) != resources {
+                continue;
             }
-            writer
-                .write_all(&buffer[..read])
-                .context("写入对齐后的 ZIP 数据失败")?;
+            let name = name.into_owned();
+            let mut file = zip
+                .by_index(i)
+                .with_context(|| format!("读取 ZIP 条目失败: index={i}"))?;
+            let options = build_file_options(&file, &name, native_packaging)?;
+
+            if file.is_dir() || is_directory_name(&name) {
+                writer
+                    .add_directory(name, options)
+                    .context("写入目录条目失败")?;
+                continue;
+            }
+
+            writer.start_file(name, options).context("写入文件头失败")?;
+            loop {
+                let read = file.read(&mut buffer).context("读取 ZIP 条目数据失败")?;
+                if read == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&buffer[..read])
+                    .context("写入对齐后的 ZIP 数据失败")?;
+            }
         }
     }
-
-    writer.finish().context("完成 APK 对齐写入失败")?;
+    writer
+        .finish()
+        .context("完成 APK 对齐写入失败")?
+        .flush()
+        .context("刷新 APK 缓冲区失败")?;
     Ok(())
 }
 
@@ -257,6 +290,81 @@ mod tests {
     use std::path::PathBuf;
     use std::process::Command;
     use tempfile::tempdir;
+    use zip::ZipArchive;
+
+    #[test]
+    fn 独立对齐保留输入且失败不破坏已有输出() {
+        let dir = tempdir().unwrap();
+        let input = dir.path().join("a.apk");
+        let output = dir.path().join("b.apk");
+        make_sample_apk(&input);
+        let bytes = fs::read(&input).unwrap();
+        align_into(&input, &output, NativeLibraryPackaging::Preserve).unwrap();
+        assert_eq!(fs::read(&input).unwrap(), bytes);
+        assert!(verify_apk_alignment(&output).unwrap().is_empty());
+        let good = fs::read(&output).unwrap();
+        fs::write(&input, b"invalid").unwrap();
+        assert!(align_into(&input, &output, NativeLibraryPackaging::Preserve).is_err());
+        assert_eq!(fs::read(output).unwrap(), good);
+    }
+
+    #[test]
+    fn 已对齐快照逐字节保留且拒绝内容损坏() {
+        let dir = tempdir().unwrap();
+        let apk = dir.path().join("in.apk");
+        let aligned = dir.path().join("aligned.apk");
+        let snapshot = dir.path().join("snapshot.apk");
+        make_sample_apk(&apk);
+        prepare_signing_input(&apk, &aligned).unwrap();
+        assert!(verify_apk_alignment(&aligned).unwrap().is_empty());
+        prepare_signing_input(&aligned, &snapshot).unwrap();
+        let mut bytes = fs::read(&aligned).unwrap();
+        assert_eq!(bytes, fs::read(&snapshot).unwrap());
+        let start = ZipArchive::new(std::io::Cursor::new(&bytes))
+            .unwrap()
+            .by_name("res/raw/payload.bin")
+            .unwrap()
+            .data_start()
+            .unwrap();
+        bytes[start as usize] ^= 1;
+        fs::write(&aligned, bytes).unwrap();
+        assert!(prepare_signing_input(&aligned, &dir.path().join("bad.apk")).is_err());
+    }
+
+    #[test]
+    fn 合并资源与对齐写入时保留主次文件原有压缩方式() {
+        let dir = tempdir().unwrap();
+        let original = dir.path().join("original.apk");
+        let output = dir.path().join("out.apk");
+        make_sample_apk(&original);
+        let mut zip = ZipWriter::new(fs::File::create(&output).unwrap());
+        let methods = [
+            ("classes.dex", CompressionMethod::Deflated),
+            ("classes2.dex", CompressionMethod::Stored),
+        ];
+        for (name, method) in methods {
+            zip.start_file(
+                name,
+                SimpleFileOptions::default().compression_method(method),
+            )
+            .unwrap();
+            zip.write_all(&(0..=255).collect::<Vec<u8>>()).unwrap();
+        }
+        drop(zip.finish().unwrap());
+        align_with_resources(
+            &output,
+            &output,
+            NativeLibraryPackaging::Preserve,
+            Some(&original),
+        )
+        .unwrap();
+        let mut result = ZipArchive::new(fs::File::open(&output).unwrap()).unwrap();
+        for (name, method) in methods {
+            assert_eq!(result.by_name(name).unwrap().compression(), method);
+        }
+        assert!(result.by_name("res/raw/payload.bin").is_ok());
+        assert!(verify_apk_alignment(&output).unwrap().is_empty());
+    }
 
     fn make_sample_apk(path: &Path) {
         let file = fs::File::create(path).unwrap();
@@ -404,7 +512,7 @@ mod tests {
 
         align_apk_with_native_packaging(&apk, NativeLibraryPackaging::Store).unwrap();
 
-        assert!(find_compressed_native_libraries(&apk).unwrap().is_empty());
+        assert!(inspect_layout(&apk, false).unwrap().1.is_empty());
         let file = fs::File::open(&apk).unwrap();
         let mut archive = ZipArchive::new(file).unwrap();
         assert_eq!(
@@ -432,7 +540,7 @@ mod tests {
         align_apk(&apk).unwrap();
 
         assert_eq!(
-            find_compressed_native_libraries(&apk).unwrap(),
+            inspect_layout(&apk, false).unwrap().1,
             vec!["lib/arm64-v8a/libdemo.so"]
         );
     }
